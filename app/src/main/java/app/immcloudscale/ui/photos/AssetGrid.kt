@@ -89,7 +89,7 @@ fun AssetGrid(
     state: LazyGridState = rememberLazyGridState(),
     contentPadding: PaddingValues = PaddingValues(0.dp),
     header: (LazyGridScope.() -> Unit)? = null,
-    selectLocal: Boolean = false, // photos only on the phone can be picked too (to back them up)
+    selectLocal: Boolean = false, // photos only on the phone can be picked too (to back them up, or delete them)
 ) {
     val selecting = selected.isNotEmpty()
     val currentColumns by rememberUpdatedState(columns)

@@ -18,6 +18,7 @@ import java.time.LocalDate
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
 import kotlin.random.Random
 
@@ -54,6 +55,9 @@ class FakeHomeServer {
         }
         server.start()
     }
+
+    /** The bodies of the requests that moved photos to the trash. */
+    val deletes = CopyOnWriteArrayList<String>()
 
     fun shutdown() = server.shutdown()
 
@@ -132,6 +136,7 @@ class FakeHomeServer {
             }.joinToString(",") + """],"total":6}""")
             path == "/api/search/cities" -> json("[" + listOf("a10", "a20", "a30", "a37").joinToString(",") { id -> assetJson(assets.first { it.id == id }) } + "]")
             path.startsWith("/api/people/") && path.endsWith("/thumbnail") -> jpeg("person:" + path.split("/")[3])
+            r.method == "DELETE" && path == "/api/assets" -> { deletes += r.body.readUtf8(); MockResponse().setResponseCode(204) }
             path.startsWith("/api/assets/") && path.endsWith("/thumbnail") -> {
                 val id = path.split("/")[3]
                 jpeg((if (q.queryParameter("size") == "preview") "preview:" else "thumb:") + id)
