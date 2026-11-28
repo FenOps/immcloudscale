@@ -37,6 +37,8 @@ data class AssetListState(
     val selected: Set<String> = emptySet(),
     val memories: List<MemoryDto> = emptyList(),
     val message: String? = null,
+    /** In the server's trash now: this phone's copies of these, and these photos only on the phone, go to its trash next. */
+    val phoneCleanup: List<AssetDto>? = null,
 ) {
     val selecting get() = selected.isNotEmpty()
 }
@@ -185,7 +187,13 @@ class AssetListViewModel(private val graph: AppGraph, val query: AssetQuery) : V
             val fixed = server.mapNotNull { a -> if (a.id in removedMeanwhile) null else editedMeanwhile[a.id] ?: a }
             if (pending.isEmpty()) fixed else mergeByDate(fixed, pending)
         }
-        _state.update { it.copy(assets = merged, loading = false, refreshing = if (keepRefreshing) it.refreshing else false) }
+        _state.update {
+            // A photo backed up meanwhile comes back under its server id: its phone-only id isn't selected any more.
+            it.copy(
+                assets = merged, loading = false, refreshing = if (keepRefreshing) it.refreshing else false,
+                selected = if (it.selected.isEmpty()) it.selected else it.selected intersect merged.mapTo(HashSet()) { a -> a.id },
+            )
+        }
     }
 
     private suspend fun pendingOnPhone(server: List<AssetDto>): List<AssetDto> = withContext(Dispatchers.IO) {
@@ -216,16 +224,14 @@ class AssetListViewModel(private val graph: AppGraph, val query: AssetQuery) : V
         viewModelScope.launch { runCatching { graph.timelineCache.save(key.first, key.second, assets, fullSyncAt) } }
     }
 
-    // Photos only on the phone can't be selected: the actions all work on the server.
-    fun toggle(id: String) = _state.update { s ->
-        if (id.startsWith(LOCAL)) s else s.copy(selected = if (id in s.selected) s.selected - id else s.selected + id)
-    }
-    fun selectAll(ids: Collection<String>) = _state.update { s -> s.copy(selected = s.selected + ids.filterNot { it.startsWith(LOCAL) }) }
+    // Photos only on the phone can be selected too, but only to delete them: the other actions work on the server.
+    fun toggle(id: String) = _state.update { s -> s.copy(selected = if (id in s.selected) s.selected - id else s.selected + id) }
+    fun selectAll(ids: Collection<String>) = _state.update { s -> s.copy(selected = s.selected + ids) }
     fun clearSelection() = _state.update { it.copy(selected = emptySet()) }
     fun consumeMessage() = _state.update { it.copy(message = null) }
 
     private fun act(label: String, removeFromList: Boolean, onDone: () -> Unit = {}, block: suspend (List<String>) -> Unit) {
-        val ids = _state.value.selected.toList()
+        val ids = serverSelected()
         if (ids.isEmpty()) return
         viewModelScope.launch {
             try {
@@ -253,13 +259,20 @@ class AssetListViewModel(private val graph: AppGraph, val query: AssetQuery) : V
     fun archiveSelected(archive: Boolean = true) = act(if (archive) "Archived" else "Unarchived", true) { graph.immich.setArchived(it, archive) }
     /** [onDone] runs once the server has them in its trash (the phone's copies follow then). */
     fun trashSelected(onDone: () -> Unit = {}) = act("Moved to trash:", true, onDone) { graph.immich.delete(it) }
+    /** Server photos to the server's trash, then (via [AssetListState.phoneCleanup]) everything selected on this phone to its trash. */
+    fun trashSelectedWithPhone() {
+        val chosen = _state.value.let { s -> s.assets.filter { it.id in s.selected } }
+        act("Moved to trash:", true, onDone = { _state.update { it.copy(phoneCleanup = chosen) } }) { graph.immich.delete(it) }
+    }
+    fun phoneCleanupStarted() = _state.update { it.copy(phoneCleanup = null) }
     fun lockSelected(onDone: () -> Unit = {}) = act("Moved to Locked folder:", true, onDone) { graph.immich.setVisibility(it, "locked") }
     fun deleteForeverSelected() = act("Deleted", true) { graph.immich.delete(it, force = true) }
     fun restoreSelected() = act("Restored", true) { graph.immich.restore(it) }
     fun addSelectedToAlbum(albumId: String) = act("Added to album:", false) { graph.immich.addToAlbum(albumId, it) }
     fun newAlbumFromSelected(name: String) = act("Created \"$name\" with", false) { graph.immich.createAlbum(name, it) }
     fun shareLinkForSelected(onLink: (String) -> Unit) {
-        val ids = _state.value.selected.toList()
+        val ids = serverSelected()
+        if (ids.isEmpty()) return
         viewModelScope.launch {
             runCatching { graph.immich.createShareLink(ids) }
                 .onSuccess { clearSelection(); onLink(it) }
@@ -273,11 +286,14 @@ class AssetListViewModel(private val graph: AppGraph, val query: AssetQuery) : V
             .onFailure { e -> _state.update { it.copy(message = e.message) } }
     }
 
+    /** The selected photos that are on the server (not the ones only on this phone). */
+    private fun serverSelected() = _state.value.selected.filterNot { it.startsWith(LOCAL) }
+
     /** Photos only on the phone that were moved to its trash: out of the timeline straight away. */
     fun dropLocal(ids: Set<String>) {
         if (ids.isEmpty()) return
         pending = pending.filter { it.id !in ids }
-        _state.update { s -> s.copy(assets = s.assets.filter { it.id !in ids }) }
+        _state.update { s -> s.copy(assets = s.assets.filter { it.id !in ids }, selected = s.selected - ids) }
     }
 
     /** Keeps the list in sync after the viewer changed or removed an asset. */

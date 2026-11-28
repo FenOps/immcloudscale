@@ -55,6 +55,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import app.immcloudscale.data.backup.PhoneCopies
@@ -137,14 +140,26 @@ fun SelectionTopBar(
     onRestore: () -> Unit,
     onCollage: () -> Unit = {},
     onLock: () -> Unit = {},
+    onlyDelete: Boolean = false, // photos only on this phone are selected: they can only be deleted
 ) {
     var more by remember { mutableStateOf(false) }
     TopAppBar(
         navigationIcon = { IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Clear selection") } },
-        title = { Text("$count selected") },
+        title = {
+            Column {
+                Text("$count selected")
+                // Why the other actions are gone: they need the photo on the server.
+                if (onlyDelete) Text(
+                    "Not backed up yet: only Delete works", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+        },
         colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
         actions = {
-            if (query == AssetQuery.Trash) {
+            if (onlyDelete) {
+                IconButton(onClick = onDelete) { Icon(Icons.Outlined.DeleteOutline, "Move to trash") }
+            } else if (query == AssetQuery.Trash) {
                 IconButton(onClick = onRestore) { Icon(Icons.AutoMirrored.Outlined.Undo, "Restore") }
                 IconButton(onClick = onDelete) { Icon(Icons.Outlined.DeleteForever, "Delete forever") }
             } else {

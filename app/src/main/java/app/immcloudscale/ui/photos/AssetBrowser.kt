@@ -10,7 +10,9 @@ import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -30,6 +32,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.immcloudscale.data.backup.PhoneCopies
 import app.immcloudscale.data.immich.AssetDto
 import app.immcloudscale.data.immich.AssetQuery
 import app.immcloudscale.graph
@@ -37,7 +40,9 @@ import app.immcloudscale.ui.components.CenteredLoading
 import app.immcloudscale.ui.components.EmptyState
 import app.immcloudscale.ui.components.ErrorState
 import app.immcloudscale.ui.components.Pullable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * A photo grid screen with everything around it: pull to refresh, selection mode and its actions,
@@ -81,9 +86,38 @@ fun AssetBrowser(
     }
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmTrash by remember { mutableStateOf(false) }
+    var confirmMixed by rememberSaveable { mutableStateOf(false) } // the selection has photos only on this phone
     var collage by remember { mutableStateOf(false) }
     var confirmLock by remember { mutableStateOf(false) }
     val phoneTrash = rememberPhoneTrash()
+    // Photos only on this phone, being moved to its trash (with the phone's copies of server photos, when both).
+    var trashingLocal by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var afterServer by rememberSaveable { mutableStateOf(false) } // the backed-up ones are already in Trash
+    val localTrash = rememberPhoneOnlyTrash { result ->
+        val keys = trashingLocal
+        trashingLocal = emptyList()
+        when (result) {
+            TrashResult.Trashed -> {
+                PhoneTrashed.add(keys)
+                vm.clearSelection()
+                scope.launch { snack.showSnackbar(if (keys.size == 1) "Moved to your phone's trash for 30 days" else "${keys.size} moved to your phone's trash for 30 days") }
+            }
+            TrashResult.Failed -> scope.launch { snack.showSnackbar("Couldn't move to your phone's trash") }
+            TrashResult.Cancelled -> if (afterServer) scope.launch { snack.showSnackbar("Kept on your phone. The backed-up ones are in Trash.") }
+        }
+        afterServer = false
+    }
+    // Once the server has its photos in Trash: one question from Android for everything that goes on the phone.
+    LaunchedEffect(st.phoneCleanup) {
+        val chosen = st.phoneCleanup ?: return@LaunchedEffect
+        val (local, server) = chosen.partition { it.isLocal }
+        val copies = withContext(Dispatchers.IO) { runCatching { PhoneCopies.copiesOf(ctx, server) }.getOrDefault(emptyList()) }
+        vm.phoneCleanupStarted()
+        trashingLocal = local.map { it.id }
+        afterServer = true
+        localTrash(copies.map { it.toString() } + local.mapNotNull { it.localUri })
+    }
+    val anyLocal = st.selected.any { it.startsWith("local:") }
     // Grouping a large library into days takes a moment: done off the main thread.
     val sections by vm.sections.collectAsStateWithLifecycle()
 
@@ -96,9 +130,10 @@ fun AssetBrowser(
             if (st.selecting) {
                 SelectionTopBar(
                     count = st.selected.size, query = vm.query,
+                    onlyDelete = anyLocal,
                     onClose = vm::clearSelection,
                     onShare = {
-                        val chosen = st.assets.filter { it.id in st.selected }
+                        val chosen = st.assets.filter { it.id in st.selected && !it.isLocal }
                         scope.launch { runCatching { shareAssets(ctx, chosen) }.onFailure { snack.showSnackbar(it.message ?: "Couldn't share") } }
                         vm.clearSelection()
                     },
@@ -106,7 +141,13 @@ fun AssetBrowser(
                     onAddToAlbum = { albumPicker = true },
                     onFavorite = { vm.favoriteSelected(!st.assets.filter { it.id in st.selected }.all { it.isFavorite }) },
                     onArchive = { vm.archiveSelected(vm.query != AssetQuery.Archive) },
-                    onDelete = { if (vm.query == AssetQuery.Trash) confirmDelete = true else confirmTrash = true },
+                    onDelete = {
+                        when {
+                            vm.query == AssetQuery.Trash -> confirmDelete = true
+                            !anyLocal -> confirmTrash = true
+                            else -> confirmMixed = true
+                        }
+                    },
                     onRestore = vm::restoreSelected,
                     onCollage = { collage = true },
                     onLock = { confirmLock = true },
@@ -151,11 +192,11 @@ fun AssetBrowser(
                         }
                     },
                     onToggle = { a ->
-                        if (a.isLocal) scope.launch { snack.showSnackbar("This photo is only on your phone. You can select it once it's backed up.") }
+                        if (a.isLocal && !canTrashOnPhone) scope.launch { snack.showSnackbar("This photo is only on your phone. You can select it once it's backed up.") }
                         else vm.toggle(a.id)
                     },
                     onSelectDay = { day ->
-                        val ids = day.assets.filter { !it.isLocal }.map { it.id }
+                        val ids = day.assets.filter { canTrashOnPhone || !it.isLocal }.map { it.id }
                         if (ids.all { it in st.selected }) ids.forEach(vm::toggle) else vm.selectAll(ids)
                     },
                     onColumnsChange = { c -> scope.launch { g.settings.update { it.copy(photoColumns = c) } } },
@@ -163,6 +204,7 @@ fun AssetBrowser(
                     onLoadMore = { vm.loadMore() },
                     contentPadding = bottomPadding,
                     header = header,
+                    selectLocal = canTrashOnPhone,
                 )
             }
         }
@@ -180,7 +222,7 @@ fun AssetBrowser(
         confirmButton = {
             TextButton(onClick = {
                 collage = false
-                val chosen = st.assets.filter { it.id in st.selected }
+                val chosen = st.assets.filter { it.id in st.selected && !it.isLocal }
                 vm.clearSelection()
                 scope.launch {
                     snack.showSnackbar(runCatching { makeCollage(g, chosen) }.fold({ vm.refresh(); "Collage added to your photos" }, { it.message ?: "Couldn't make the collage" }))
@@ -196,7 +238,7 @@ fun AssetBrowser(
         confirmButton = {
             TextButton(onClick = {
                 confirmLock = false
-                val chosen = st.assets.filter { it.id in st.selected }
+                val chosen = st.assets.filter { it.id in st.selected && !it.isLocal }
                 vm.lockSelected { phoneTrash(chosen) }
             }) { Text("Move to Locked folder") }
         },
@@ -204,9 +246,22 @@ fun AssetBrowser(
     )
     if (confirmTrash) TrashConfirmDialog(st.selected.size, onDismiss = { confirmTrash = false }, onConfirm = {
         confirmTrash = false
-        val chosen = st.assets.filter { it.id in st.selected }
+        val chosen = st.assets.filter { it.id in st.selected && !it.isLocal }
         vm.trashSelected { phoneTrash(chosen) }
     })
+    if (confirmMixed) {
+        val chosen = st.assets.filter { it.id in st.selected }
+        val local = chosen.filter { it.isLocal }
+        val dismiss = { confirmMixed = false }
+        if (local.size == chosen.size) ConfirmPhoneTrash(local.size, video = local.singleOrNull()?.isVideo == true, onDismiss = dismiss) {
+            confirmMixed = false
+            trashingLocal = local.map { it.id }
+            localTrash(local.mapNotNull { it.localUri })
+        } else ConfirmMixedTrash(chosen.size - local.size, local.size, onDismiss = dismiss) {
+            confirmMixed = false
+            vm.trashSelectedWithPhone()
+        }
+    }
     if (confirmDelete) AlertDialog(
         onDismissRequest = { confirmDelete = false },
         title = { Text("Delete forever?") },
@@ -215,3 +270,21 @@ fun AssetBrowser(
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
     )
 }
+
+/** Deleting backed-up photos together with ones only on this phone: says where each kind goes. */
+@Composable
+fun ConfirmMixedTrash(server: Int, local: Int, onDismiss: () -> Unit, onConfirm: () -> Unit) = AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text("Move ${server + local} items to trash?") },
+    text = {
+        Text(
+            "$server backed up: ${if (server == 1) "it goes" else "they go"} to Trash in your library, and you can restore ${if (server == 1) "it" else "them"} for 30 days.\n\n" +
+                "$local not backed up: this phone has the only ${if (local == 1) "copy" else "copies"}. ${if (local == 1) "It goes" else "They go"} " +
+                "to your phone's trash, and Android deletes ${if (local == 1) "it" else "them"} for good after 30 days.",
+        )
+    },
+    confirmButton = {
+        TextButton(onClick = onConfirm, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Move to trash") }
+    },
+    dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+)

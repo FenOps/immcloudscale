@@ -1,8 +1,10 @@
 package app.immcloudscale.ui.photos
 
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import app.immcloudscale.data.immich.AssetQuery
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -25,6 +27,33 @@ class PhoneTrashTest {
         compose.onNodeWithText("They aren't backed up, so these are the only copies. They go to your phone's trash, where Android keeps them for 30 days, then deletes them for good.").assertExists()
         compose.onNodeWithText("Move to trash").performClick()
         assertTrue(confirmed)
+    }
+
+    @Test fun deletingBackedUpAndPhoneOnlyPhotosTogetherSaysWhereEachGoes() {
+        var confirmed = false
+        compose.setContent { ConfirmMixedTrash(server = 2, local = 1, onDismiss = {}) { confirmed = true } }
+        compose.onNodeWithText("Move 3 items to trash?").assertExists()
+        compose.onNodeWithText(
+            "2 backed up: they go to Trash in your library, and you can restore them for 30 days.\n\n" +
+                "1 not backed up: this phone has the only copy. It goes to your phone's trash, and Android deletes it for good after 30 days.",
+        ).assertExists()
+        compose.onNodeWithText("Move to trash").performClick()
+        assertTrue(confirmed)
+    }
+
+    @Test fun withPhoneOnlyPhotosSelectedOnlyDeleteIsOffered() {
+        var deleted = false
+        compose.setContent {
+            SelectionTopBar(
+                count = 2, query = AssetQuery.Timeline, onClose = {}, onShare = {}, onLink = {}, onAddToAlbum = {},
+                onFavorite = {}, onArchive = {}, onDelete = { deleted = true }, onRestore = {}, onlyDelete = true,
+            )
+        }
+        compose.onNodeWithContentDescription("Share").assertDoesNotExist()
+        compose.onNodeWithContentDescription("More").assertDoesNotExist()
+        compose.onNodeWithText("Not backed up yet: only Delete works").assertExists()
+        compose.onNodeWithContentDescription("Move to trash").performClick()
+        assertTrue(deleted)
     }
 
     @Test fun oneVideo() {

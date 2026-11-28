@@ -14,6 +14,8 @@ import app.immcloudscale.ui.gui.FakeHomeServer
 import app.immcloudscale.ui.photos.AssetListViewModel
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -60,6 +62,28 @@ class LibraryRefreshTest {
             }
         }
         waitFor { photos.state.value.assets.isNotEmpty() && files.state.value.items.isNotEmpty() }
+    }
+
+    @Test fun photosOnlyOnThePhoneNeverReachTheServer() {
+        runBlocking { graph.settings.update { it.copy(immichUrl = home.base, immichToken = "demo", immichTokenIsApiKey = true) } }
+        val photos = AssetListViewModel(graph, AssetQuery.Timeline)
+        waitFor { photos.state.value.assets.isNotEmpty() }
+        val first = photos.state.value.assets.first()
+        photos.toggle("local:1")
+        photos.toggle(first.id)
+        photos.trashSelectedWithPhone()
+        waitFor { photos.state.value.phoneCleanup != null }
+        assertEquals(1, home.deletes.size)
+        assertTrue(first.id in home.deletes[0])
+        assertFalse("local:" in home.deletes[0])
+        assertEquals(listOf(first.id), photos.state.value.phoneCleanup!!.map { it.id })
+        assertTrue(photos.state.value.selected.isEmpty())
+
+        // Only photos on the phone selected: nothing to ask the server.
+        photos.toggle("local:2")
+        photos.trashSelected()
+        idle()
+        assertEquals(1, home.deletes.size)
     }
 
     private fun idle() = shadowOf(Looper.getMainLooper()).idle()
