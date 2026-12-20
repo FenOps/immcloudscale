@@ -49,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,6 +89,8 @@ data class CollectionsState(
 /** Names given to people in this run of the app, shown straight away on the screens that listed them before. */
 object PersonNames {
     val renamed = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** People hidden or merged into someone else: out of the lists until they're loaded again. */
+    val gone = MutableStateFlow<Set<String>>(emptySet())
 }
 
 class CollectionsViewModel(private val g: AppGraph) : ViewModel() {
@@ -99,6 +102,7 @@ class CollectionsViewModel(private val g: AppGraph) : ViewModel() {
     fun refresh() {
         if (!g.settingsState.value.immichConfigured) { _state.update { it.copy(loading = false) }; return }
         _state.update { it.copy(loading = true, error = null) }
+        val goneBefore = PersonNames.gone.value // hidden while this loads: the answer may be from before
         viewModelScope.launch {
             val albums = async { runCatching { g.immich.albums() } }
             val shared = async { runCatching { g.immich.sharedAlbums() } }
@@ -106,7 +110,11 @@ class CollectionsViewModel(private val g: AppGraph) : ViewModel() {
             val places = async { runCatching { g.immich.places() } }
             val a = albums.await()
             // The server's names are the latest now (also ones given in Immich's own web page since).
-            people.await().getOrNull()?.let { found -> PersonNames.renamed.update { it - found.map(PersonDto::id).toSet() } }
+            people.await().getOrNull()?.let { found ->
+                val ids = found.map(PersonDto::id).toSet()
+                PersonNames.renamed.update { it - ids }
+                PersonNames.gone.update { it - (ids intersect goneBefore) } // shown again (in Immich's web page, or here)
+            }
             _state.value = CollectionsState(
                 albums = a.getOrDefault(emptyList()).filter { !it.shared },
                 shared = shared.await().getOrDefault(emptyList()),
@@ -150,7 +158,9 @@ fun CollectionsScreen(
     val vm = graphViewModel { CollectionsViewModel(it) }
     val st by vm.state.collectAsStateWithLifecycle()
     var newAlbum by remember { mutableStateOf(false) }
-    CollectionsContent(st, onOpen, { newAlbum = true }, onAccount, accountName, thumb, personThumb, vm::refresh, bottomPadding)
+    var hidden by rememberSaveable { mutableStateOf(false) }
+    CollectionsContent(st, onOpen, { newAlbum = true }, onAccount, accountName, thumb, personThumb, vm::refresh, bottomPadding, onShowHidden = { hidden = true })
+    if (hidden) HiddenPeopleDialog(onDismiss = { hidden = false }, onShown = vm::refresh)
     if (newAlbum) NewAlbumDialog(onDismiss = { newAlbum = false }) { name ->
         newAlbum = false
         vm.createAlbum(name) { onOpen(CollectionTarget.Album(it)) }
@@ -181,8 +191,11 @@ fun CollectionsContent(
     personThumb: (String) -> String?,
     onRefresh: () -> Unit,
     bottomPadding: PaddingValues,
+    onShowHidden: (() -> Unit)? = null,
 ) {
     val renamed by PersonNames.renamed.collectAsStateWithLifecycle()
+    val gone by PersonNames.gone.collectAsStateWithLifecycle()
+    val people = st.people.filter { it.id !in gone }
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("Collections") },
@@ -211,12 +224,13 @@ fun CollectionsContent(
                 ).filter { it.third != CollectionTarget.PhoneTrash || canTrashOnPhone } // older phones have no trash
                 items(quick, key = { it.second }) { (icon, label, target) -> QuickTile(icon, label) { onOpen(target) } }
 
-                if (st.people.isNotEmpty()) {
+                // With everyone hidden, the header stays: it's the way back to them.
+                if (people.isNotEmpty() || (onShowHidden != null && gone.isNotEmpty())) {
                     item(span = { GridItemSpan(maxLineSpan) }, key = "people") {
                         Column {
-                            SectionHeader("People", start = 4.dp)
-                            LazyRow(Modifier.bleed(12.dp), contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                                items(st.people, key = { it.id }) { person ->
+                            SectionHeader("People", start = 4.dp, trailing = onShowHidden?.let { { TextButton(onClick = it) { Text("Show hidden") } } })
+                            if (people.isNotEmpty()) LazyRow(Modifier.bleed(12.dp), contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                items(people, key = { it.id }) { person ->
                                     val p = person.copy(name = renamed[person.id] ?: person.name)
                                     Column(
                                         Modifier.width(76.dp).clickable { onOpen(CollectionTarget.Person(p)) },

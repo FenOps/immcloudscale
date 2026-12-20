@@ -16,8 +16,8 @@ android {
         applicationId = "app.immcloudscale"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.5.4"
+        versionCode = 16
+        versionName = "0.5.5"
     }
 
     // Release signing: storeFile / storePassword / keyAlias / keyPassword in keystore.properties

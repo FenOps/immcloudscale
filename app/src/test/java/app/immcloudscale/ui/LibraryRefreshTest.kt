@@ -94,6 +94,22 @@ class LibraryRefreshTest {
         assertTrue("\"name\":\"Nina\"" in home.renames[0])
     }
 
+    @Test fun mergingAndHidingPeople() {
+        runBlocking { graph.settings.update { it.copy(immichUrl = home.base, immichToken = "demo", immichTokenIsApiKey = true) } }
+        assertTrue(runBlocking { graph.immich.mergePeople("p0", listOf("p4", "p5")) }.all { it.success })
+        assertEquals(1, home.merges.size)
+        assertTrue(home.merges[0].startsWith("p0 "))
+        assertTrue("\"p4\"" in home.merges[0] && "\"p5\"" in home.merges[0])
+        // One of them couldn't be merged: the other still was, and each answer says which.
+        val mixed = runBlocking { graph.immich.mergePeople("p0", listOf("p3", "p9")) }
+        assertEquals(listOf("p3" to true, "p9" to false), mixed.map { it.id to it.success })
+        assertEquals("not_found", mixed[1].error)
+
+        runBlocking { graph.immich.setPersonHidden("p3", true) }
+        assertTrue("\"isHidden\":true" in home.renames.last())
+        assertEquals(listOf("p7"), runBlocking { graph.immich.hiddenPeople() }.map { it.id })
+    }
+
     private fun idle() = shadowOf(Looper.getMainLooper()).idle()
 
     private fun waitFor(condition: () -> Boolean) {
