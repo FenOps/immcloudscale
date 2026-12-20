@@ -228,6 +228,7 @@ class AssetListViewModel(private val graph: AppGraph, val query: AssetQuery) : V
     fun toggle(id: String) = _state.update { s -> s.copy(selected = if (id in s.selected) s.selected - id else s.selected + id) }
     fun selectAll(ids: Collection<String>) = _state.update { s -> s.copy(selected = s.selected + ids) }
     fun clearSelection() = _state.update { it.copy(selected = emptySet()) }
+    fun say(text: String) = _state.update { it.copy(message = text) }
     fun consumeMessage() = _state.update { it.copy(message = null) }
 
     private fun act(label: String, removeFromList: Boolean, onDone: () -> Unit = {}, block: suspend (List<String>) -> Unit) {

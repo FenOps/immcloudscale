@@ -134,6 +134,23 @@ class ImmichClient(
     suspend fun sharedAlbums(): List<AlbumDto> = parse(call("GET", "/albums?shared=true"))
     suspend fun people(): List<PersonDto> = parse<PeopleResponse>(call("GET", "/people")).people.filter { !it.isHidden }
     suspend fun renamePerson(id: String, name: String): PersonDto = parse(call("PUT", "/people/$id", buildJsonObject { put("name", name) }))
+    suspend fun person(id: String): PersonDto = parse(call("GET", "/people/$id"))
+    /** Hidden people come after everyone else, so a big library needs more than the first page. */
+    suspend fun hiddenPeople(): List<PersonDto> {
+        val hidden = mutableListOf<PersonDto>()
+        for (page in 1..50) {
+            val r = parse<PeopleResponse>(call("GET", "/people?withHidden=true&size=1000&page=$page"))
+            hidden += r.people.filter { it.isHidden }
+            if (!r.hasNextPage) break
+        }
+        return hidden
+    }
+    suspend fun setPersonHidden(id: String, hidden: Boolean) {
+        call("PUT", "/people/$id", buildJsonObject { put("isHidden", hidden) })
+    }
+    /** Moves the faces of [ids] to [into]; the ones merged are gone afterwards. One result per id: some can fail while others worked. */
+    suspend fun mergePeople(into: String, ids: List<String>): List<MergeResult> =
+        parse(call("POST", "/people/$into/merge", buildJsonObject { ids(ids) }))
     /** One representative asset per city: Immich's "Places". */
     suspend fun places(): List<AssetDto> = parse(call("GET", "/search/cities"))
     suspend fun memories(): List<MemoryDto> =

@@ -56,6 +56,9 @@ class FakeHomeServer {
         server.start()
     }
 
+    /** "<into> <body>" of each request that merged people. */
+    val merges = CopyOnWriteArrayList<String>()
+
     /** The bodies of the requests that named a person. */
     val renames = CopyOnWriteArrayList<String>()
 
@@ -134,10 +137,18 @@ class FakeHomeServer {
                 album("al1", "Summer in Lisbon", "a24", 142), album("al2", "Hiking the Alps", "a40", 58),
                 album("al3", "Paris weekend", "a30", 77), album("al4", "Family", "a13", 312, true),
             ).joinToString(",") + "]")
+            path == "/api/people" && q.queryParameter("withHidden") == "true" ->
+                json("""{"people":[{"id":"p0","name":"Léa","isHidden":false},{"id":"p7","name":"","isHidden":true}],"total":2}""")
             path == "/api/people" -> json("""{"people":[""" + listOf("Léa", "Hugo", "Mamie", "Tom", "", "Inès").mapIndexed { i, n ->
                 """{"id":"p$i","name":"$n","isHidden":false}"""
             }.joinToString(",") + """],"total":6}""")
             path == "/api/search/cities" -> json("[" + listOf("a10", "a20", "a30", "a37").joinToString(",") { id -> assetJson(assets.first { it.id == id }) } + "]")
+            r.method == "POST" && path.startsWith("/api/people/") && path.endsWith("/merge") -> {
+                val body = r.body.readUtf8()
+                merges += path.split("/")[3] + " " + body
+                val ids = Regex("\"(p\\d+)\"").findAll(body).map { it.groupValues[1] }.toList()
+                json("[" + ids.joinToString(",") { """{"id":"$it","success":${it != "p9"}${if (it == "p9") ""","error":"not_found"""" else ""}}""" } + "]")
+            }
             r.method == "PUT" && path.startsWith("/api/people/") -> {
                 val body = r.body.readUtf8()
                 renames += body

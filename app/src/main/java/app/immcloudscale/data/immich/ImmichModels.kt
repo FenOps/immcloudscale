@@ -52,6 +52,9 @@ data class PersonDto(
 )
 
 @Serializable
+data class MergeResult(val id: String, val success: Boolean = false, val error: String? = null) // no "success": not merged
+
+@Serializable
 data class AssetDto(
     val id: String,
     /** IMAGE, VIDEO, AUDIO, OTHER */
@@ -113,7 +116,7 @@ data class AlbumDto(
 )
 
 @Serializable
-data class PeopleResponse(val people: List<PersonDto> = emptyList(), val total: Int = 0)
+data class PeopleResponse(val people: List<PersonDto> = emptyList(), val total: Int = 0, val hasNextPage: Boolean = false)
 
 @Serializable
 data class MemoryData(val year: Int = 0)
