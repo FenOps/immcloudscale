@@ -194,13 +194,14 @@ func withoutMove(t *testing.T, a Account) Account {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.Close() })
+	behind := net.JoinHostPort(a.Host, strconv.Itoa(a.Port))
 	go func() {
 		for {
 			c, err := l.Accept()
 			if err != nil {
 				return
 			}
-			up, err := net.Dial("tcp", net.JoinHostPort(a.Host, strconv.Itoa(a.Port)))
+			up, err := net.Dial("tcp", behind)
 			if err != nil {
 				_ = c.Close()
 				return
