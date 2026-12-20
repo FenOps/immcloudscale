@@ -200,6 +200,7 @@ class FakeHomeServer {
                     "html":"<h2 style='font-family:sans-serif'>${m.subject}</h2><p style='font-family:sans-serif;font-size:16px'>${m.preview}</p><p style='font-family:sans-serif;font-size:16px'>Best,<br>${m.fromName}</p>",
                     "attachmentList":[${if (m.attachments > 0) """{"filename":"tax-return-2025.pdf","file_type":"application/pdf","size":1204000,"content_hash":"h1","inline":false}""" else ""}]}""")
             }
+            path.startsWith("/api/v1/me/mail/accounts/") && path.endsWith("/password") -> MockResponse().setResponseCode(204)
             path == "/api/v1/me/mail/delete" -> {
                 val body = r.body.readUtf8()
                 mailDeletes += body

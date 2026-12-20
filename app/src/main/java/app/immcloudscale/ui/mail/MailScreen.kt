@@ -49,6 +49,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -104,7 +105,7 @@ fun MailScreen(onOpen: (MailItem) -> Unit, onMailboxes: () -> Unit, onAccount: (
         vm.refresh()
         onPauseOrDispose {}
     }
-    LaunchedEffect(st.message) { st.message?.let { snack.showSnackbar(it); vm.consumeMessage() } }
+    LaunchedEffect(st.message) { st.message?.let { snack.showSnackbar(it, duration = SnackbarDuration.Long); vm.consumeMessage() } }
     BackHandler(st.selected.isNotEmpty()) { vm.clearSelection() }
 
     Scaffold(snackbarHost = { SnackbarHost(snack, Modifier.padding(bottom = bottomPadding.calculateBottomPadding())) }) { pad ->
@@ -126,8 +127,8 @@ fun MailScreen(onOpen: (MailItem) -> Unit, onMailboxes: () -> Unit, onAccount: (
                     action = "Add a mailbox", onAction = onMailboxes,
                 )
                 else -> {
-                    st.deleting?.let { (done, total) -> DeletingBar(done, total) }
                     Filters(st, status, vm)
+                    st.deleting?.let { (done, total) -> DeletingBar(done, total) }
                     MailList(st, vm, onOpen, bottomPadding)
                 }
             }
@@ -154,11 +155,10 @@ fun MailScreen(onOpen: (MailItem) -> Unit, onMailboxes: () -> Unit, onAccount: (
 @Composable
 internal fun DeletingBar(done: Int, total: Int) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Text(
-            "Deleting $done of $total… (you can leave this screen)", style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-        )
-        LinearProgressIndicator(progress = { done / total.toFloat() }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+        val what = if (done > 0) "$done of $total" else if (total == 1) "1 email" else "$total emails"
+        Text("Deleting $what… (you can leave this screen)", style = MaterialTheme.typography.bodySmall)
+        val bar = Modifier.fillMaxWidth().padding(top = 4.dp)
+        if (done == 0) LinearProgressIndicator(bar) else LinearProgressIndicator(progress = { done / total.toFloat() }, modifier = bar)
     }
 }
 
@@ -251,12 +251,21 @@ private fun Filters(st: MailState, status: MailStatus, vm: MailViewModel) {
 private fun MailList(st: MailState, vm: MailViewModel, onOpen: (MailItem) -> Unit, bottomPadding: PaddingValues) {
     val list = rememberLazyListState()
     val nearEnd by remember { derivedStateOf { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.let { it >= list.layoutInfo.totalItemsCount - 10 } == true } }
-    // Also when everything loaded so far was deleted: there's no row left to scroll to.
-    LaunchedEffect(nearEnd, st.items.size, st.page, st.shown.isEmpty()) { if (nearEnd || st.shown.isEmpty()) vm.loadMore() }
+    LaunchedEffect(nearEnd, st.items.size, st.page, st.deleting == null) { if (nearEnd) vm.loadMore() }
+    // Everything loaded so far was deleted: there's no row left to scroll to.
+    LaunchedEffect(st.shown.isEmpty(), st.more, st.loading, st.error, st.deleting == null) {
+        if (st.shown.isEmpty() && st.error == null) vm.loadMore()
+    }
     PullToRefreshBox(st.loading && st.shown.isNotEmpty() && st.page <= 1, { vm.refresh(full = true) }, Modifier.fillMaxSize()) {
         when {
-            st.shown.isEmpty() && (st.loading || (st.more && st.error == null)) -> CenteredLoading()
+            st.shown.isEmpty() && st.items.isNotEmpty() && st.deleting != null -> Pullable {
+                EmptyState(Icons.Outlined.Delete, "Deleting these emails", "Any that can't be deleted come back here.")
+            }
+            st.shown.isEmpty() && (st.loading || (st.more && st.error == null)) -> Pullable { CenteredLoading() }
             st.shown.isEmpty() && st.error != null -> Pullable { ErrorState(st.error, { vm.refresh(full = true) }) }
+            st.shown.isEmpty() && st.items.isNotEmpty() -> Pullable {
+                EmptyState(Icons.Outlined.Mail, "Nothing left here", "The emails that were here are deleted. Pull down to check for more.")
+            }
             st.shown.isEmpty() && st.query.text.isNotBlank() -> Pullable { EmptyState(Icons.Outlined.SearchOff, "No emails found", "Nothing matches \"${st.query.text}\".") }
             st.shown.isEmpty() -> Pullable {
                 EmptyState(Icons.Outlined.Mail, "No emails yet", "Your mail is being copied to the NAS. A big mailbox can take a few hours the first time.")

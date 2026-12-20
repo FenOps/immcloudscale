@@ -199,6 +199,9 @@ func trashFolder(c *client.Client) (string, []folder, error) {
 // groupSize is how many messages are looked for and moved in one go: one by one, a few dozen take minutes.
 const groupSize = 25
 
+// errInTrash: the copies are in the Trash already, so trying again would only add more.
+var errInTrash = errors.New("it's in the Trash, but also still where it was")
+
 // deleteIn deletes the messages at idx that are in the selected folder, and sets their results.
 func deleteIn(ctx context.Context, c *client.Client, msgs []Message, idx []int, results []error, folder, trash string) {
 	for group := range slices.Chunk(idx, groupSize) {
@@ -212,7 +215,7 @@ func deleteIn(ctx context.Context, c *client.Client, msgs []Message, idx []int, 
 		if err == nil {
 			continue
 		}
-		if len(group) == 1 || c.State() != imap.SelectedState {
+		if len(group) == 1 || c.State() != imap.SelectedState || errors.Is(err, errInTrash) {
 			for _, i := range group {
 				results[i] = err
 			}
@@ -317,14 +320,20 @@ func remove(c *client.Client, uids []uint32, folder, trash string) error {
 		return errors.New("this mail server can't delete a single message safely: delete it in your webmail")
 	}
 	// Delete for good (after the copy to Trash, or when there's no Trash), touching only these messages.
-	if err := c.UidStore(set, imap.FormatFlagsOp(imap.AddFlags, true), []any{imap.DeletedFlag}, nil); err != nil {
+	err := c.UidStore(set, imap.FormatFlagsOp(imap.AddFlags, true), []any{imap.DeletedFlag}, nil)
+	if err == nil {
+		var status *imap.StatusResp
+		if status, err = c.Execute(&uidExpunge{set}, nil); err == nil {
+			err = status.Err()
+		}
+	}
+	if err != nil && trash != "" && !strings.EqualFold(folder, trash) {
+		return fmt.Errorf("%w: %w", errInTrash, err)
+	}
+	if err != nil {
 		return fmt.Errorf("deleting it: %w", err)
 	}
-	status, err := c.Execute(&uidExpunge{set}, nil)
-	if err == nil {
-		err = status.Err()
-	}
-	return err
+	return nil
 }
 
 // uidExpunge is UID EXPUNGE (RFC 4315): removes only the given messages, not others marked deleted elsewhere.

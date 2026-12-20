@@ -1,6 +1,7 @@
 package mailserver
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -9,6 +10,8 @@ import (
 	"log"
 	"net"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +30,8 @@ type fakeMail struct {
 	searches  []string          // the folder of each SEARCH
 	moves     int
 	noGroups  bool   // refuses to search for several messages at once
+	loose     bool   // finds every message, whatever was searched for
+	noExpunge bool   // refuses UID EXPUNGE
 	stuck     string // a Message-ID that can't be moved
 	closed    map[string]bool
 	afterMove func()
@@ -84,6 +89,9 @@ func (b fakeBox) SearchMessages(uid bool, c *imap.SearchCriteria) ([]uint32, err
 	if b.f.noGroups && len(c.Or) > 0 {
 		return nil, errors.New("too complicated")
 	}
+	if b.f.loose {
+		c = imap.NewSearchCriteria()
+	}
 	return b.Mailbox.SearchMessages(uid, c)
 }
 
@@ -136,11 +144,84 @@ func startFake(t *testing.T, folders map[string]string) (*fakeMail, Account) {
 		t.Fatal(err)
 	}
 	s := server.New(f)
+	s.Enable(uidPlus{f})
 	s.AllowInsecureAuth = true
 	s.ErrorLog = log.New(io.Discard, "", 0)
 	go func() { _ = s.Serve(l) }()
 	t.Cleanup(func() { _ = s.Close() })
 	return f, Account{Host: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port, Security: "None", Login: "username", Password: "password"}
+}
+
+// uidPlus adds UID EXPUNGE, which the library's server doesn't have.
+type uidPlus struct{ f *fakeMail }
+
+func (uidPlus) Capabilities(server.Conn) []string { return []string{"UIDPLUS"} }
+func (u uidPlus) Command(name string) server.HandlerFactory {
+	if name != "EXPUNGE" {
+		return nil
+	}
+	return func() server.Handler { return &expunge{f: u.f} }
+}
+
+type expunge struct {
+	f   *fakeMail
+	set *imap.SeqSet
+}
+
+func (e *expunge) Parse(fields []any) (err error) {
+	if len(fields) == 1 {
+		e.set, err = imap.ParseSeqSet(fmt.Sprint(fields[0]))
+	}
+	return err
+}
+
+func (e *expunge) Handle(server.Conn) error { return errors.New("would remove other messages too") }
+
+func (e *expunge) UidHandle(conn server.Conn) error {
+	if e.f.noExpunge {
+		return errors.New("not now")
+	}
+	b := conn.Context().Mailbox.(fakeBox)
+	b.Messages = slices.DeleteFunc(b.Messages, func(m *memory.Message) bool { return e.set.Contains(m.Uid) })
+	return nil
+}
+
+// withoutMove is the same server for a client that isn't told about MOVE.
+func withoutMove(t *testing.T, a Account) Account {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", net.JoinHostPort(a.Host, strconv.Itoa(a.Port)))
+			if err != nil {
+				_ = c.Close()
+				return
+			}
+			go func() { _, _ = io.Copy(up, c); _ = up.Close() }()
+			go func() {
+				defer c.Close()
+				for r := bufio.NewReader(up); ; {
+					line, err := r.ReadString('\n')
+					if strings.Contains(line, "CAPABILITY") {
+						line = strings.Replace(line, " MOVE", "", 1)
+					}
+					if _, werr := io.WriteString(c, line); err != nil || werr != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	a.Port = l.Addr().(*net.TCPAddr).Port
+	return a
 }
 
 func (f *fakeMail) box(t *testing.T, name string) *memory.Mailbox {
@@ -202,7 +283,7 @@ func TestManyMessagesAreDeletedInGroups(t *testing.T) {
 	for _, id := range ids {
 		f.add(t, id, "INBOX", allMail)
 	}
-	f.add(t, "keep-m01@example.com", "INBOX", allMail) // contains another's ID
+	f.add(t, "other@example.com", "INBOX", allMail)
 	res, err := Delete(context.Background(), a, inbox(ids...))
 	wantGone(t, res, err)
 	if n := len(f.box(t, trashBox).Messages); n != 31 {
@@ -345,6 +426,49 @@ func TestSpamThatIsntMarkedIsStillSearched(t *testing.T) {
 	res, err := Delete(context.Background(), a, inbox("junk@example.com"))
 	wantGone(t, res, err)
 	if n := len(f.box(t, "Trash").Messages); n != 1 {
+		t.Fatalf("%d in Trash", n)
+	}
+}
+
+func TestOnlyExactMatchesAreDeleted(t *testing.T) {
+	f, a := startFake(t, gmail())
+	f.loose = true
+	f.add(t, "m01@example.com", "INBOX", allMail)
+	f.add(t, "keep-m01@example.com", "INBOX", allMail)
+	res, err := Delete(context.Background(), a, inbox("m01@example.com"))
+	wantGone(t, res, err)
+	if left := f.box(t, "INBOX").Messages; len(left) != 1 || !bytes.Contains(left[0].Body, []byte("keep-m01")) {
+		t.Fatalf("%d left in INBOX", len(left))
+	}
+}
+
+func TestWithoutMoveMessagesAreCopiedAndRemoved(t *testing.T) {
+	f, a := startFake(t, map[string]string{"Trash": ""})
+	ids := names(30)
+	for _, id := range ids {
+		f.add(t, id, "INBOX")
+	}
+	f.add(t, "marked@example.com", "INBOX")
+	f.box(t, "INBOX").Messages[30].Flags = []string{imap.DeletedFlag} // by another mail app
+	res, err := Delete(context.Background(), withoutMove(t, a), inbox(ids...))
+	wantGone(t, res, err)
+	if in, trash := len(f.box(t, "INBOX").Messages), len(f.box(t, "Trash").Messages); in != 1 || trash != 30 || f.moves != 0 {
+		t.Fatalf("%d in INBOX, %d in Trash, %d moves", in, trash, f.moves)
+	}
+}
+
+func TestAFailedRemovalDoesntCopyToTrashAgain(t *testing.T) {
+	f, a := startFake(t, map[string]string{"Trash": ""})
+	f.noExpunge = true
+	ids := names(10)
+	for _, id := range ids {
+		f.add(t, id, "INBOX")
+	}
+	res, err := Delete(context.Background(), withoutMove(t, a), inbox(ids...))
+	if err != nil || slices.Contains(res, nil) {
+		t.Fatalf("%v %v", res, err)
+	}
+	if n := len(f.box(t, "Trash").Messages); n != 10 {
 		t.Fatalf("%d in Trash", n)
 	}
 }

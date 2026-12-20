@@ -29,6 +29,7 @@ data class MailState(
     val hidden: Set<String> = emptySet(), // deleted or being deleted, whatever the server still lists
     val message: String? = null,
     val needPassword: String? = null, // a mailbox whose password the server needs before it can delete there
+    val retry: Set<String> = emptySet(), // what to delete once it has that password
 ) {
     val shown = items.filter { it.key() !in hidden }
 }
@@ -63,7 +64,7 @@ class MailViewModel(private val g: AppGraph) : ViewModel() {
 
     fun loadMore() {
         val s = _state.value
-        if (s.more && !s.loading) load(reset = false)
+        if (s.more && !s.loading && s.deleting == null) load(reset = false)
     }
 
     private fun load(reset: Boolean, debounce: Boolean = false) {
@@ -90,7 +91,7 @@ class MailViewModel(private val g: AppGraph) : ViewModel() {
     fun selectAll() = _state.update { s -> s.copy(selected = s.shown.mapTo(HashSet()) { it.key() }) }
     fun clearSelection() = _state.update { it.copy(selected = emptySet()) }
     fun consumeMessage() = _state.update { it.copy(message = null) }
-    fun dismissPassword() = _state.update { it.copy(needPassword = null) }
+    fun dismissPassword() = _state.update { it.copy(needPassword = null, retry = emptySet()) }
 
     init {
         viewModelScope.launch { MailDeletion.hidden.collect { h -> _state.update { it.copy(hidden = h, selected = it.selected - h) } } }
@@ -99,14 +100,24 @@ class MailViewModel(private val g: AppGraph) : ViewModel() {
             MailDeletion.finished.collect { f ->
                 if (f == null) return@collect
                 MailDeletion.finished.value = null
-                _state.update { it.copy(selected = it.selected + f.kept, needPassword = f.needPassword, message = f.message) }
+                _state.update {
+                    it.copy(
+                        // Not added to emails picked meanwhile: those weren't confirmed.
+                        selected = it.selected.ifEmpty { f.kept.filterTo(HashSet()) { k -> it.items.any { m -> m.key() == k } } },
+                        // What was deleted moved the later emails up a page: go through the pages again when scrolling.
+                        page = if (f.deleted > 0) 0 else it.page, more = it.more || f.deleted > 0,
+                        needPassword = f.needPassword,
+                        retry = if (f.needPassword != null) f.kept else emptySet(), message = f.message,
+                    )
+                }
             }
         }
     }
 
     /** Deletes the picked messages from the mail server and the archive, also when the screen is left meanwhile. */
-    fun deleteSelected() {
-        val keys = _state.value.selected.toList()
+    fun deleteSelected() = delete(_state.value.selected.toList())
+
+    private fun delete(keys: List<String>) {
         if (keys.isEmpty() || MailDeletion.job?.isActive == true) return
         MailDeletion.hidden.update { it + keys }
         MailDeletion.progress.value = 0 to keys.size
@@ -137,7 +148,7 @@ class MailViewModel(private val g: AppGraph) : ViewModel() {
             } finally {
                 MailDeletion.hidden.update { it - left }
                 MailDeletion.progress.value = null
-                MailDeletion.finished.value = MailDeletion.Result(left, needPassword, deleteSummary(deleted, failed, error, needPassword != null))
+                MailDeletion.finished.value = MailDeletion.Result(deleted, left, needPassword, deleteSummary(deleted, left.size, failed, error, needPassword != null))
             }
         }
     }
@@ -147,8 +158,9 @@ class MailViewModel(private val g: AppGraph) : ViewModel() {
         viewModelScope.launch {
             try {
                 g.mail.setPassword(account, password)
-                _state.update { it.copy(needPassword = null) }
-                deleteSelected()
+                val keys = _state.value.retry.toList()
+                dismissPassword()
+                delete(keys)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _state.update { it.copy(message = e.message ?: "That password didn't work") }
@@ -162,8 +174,8 @@ private const val DELETE_PART = 10
 
 /** The deletion running now, kept outside the screen so it carries on when you leave it. */
 object MailDeletion {
-    /** What became of it: the emails still there, and the mailbox whose password is needed first. */
-    data class Result(val kept: Set<String>, val needPassword: String?, val message: String?)
+    /** What became of it: how many are gone, the emails still there, and the mailbox whose password is needed first. */
+    data class Result(val deleted: Int, val kept: Set<String>, val needPassword: String?, val message: String?)
 
     var job: Job? = null
     val progress = MutableStateFlow<Pair<Int, Int>?>(null)
@@ -172,16 +184,13 @@ object MailDeletion {
     val hidden = MutableStateFlow<Set<String>>(emptySet())
 }
 
-/** What to say after deleting; null when only the password question is left. */
-internal fun deleteSummary(deleted: Int, failed: List<MailDeleteFail>, error: String?, needPassword: Boolean): String? {
-    val done = when {
-        failed.isEmpty() -> if (deleted == 1) "Email deleted" else "$deleted emails deleted"
-        deleted == 0 -> "Couldn't delete: ${failed.first().error}"
-        else -> "$deleted deleted, ${failed.size} couldn't be: ${failed.first().error}"
-    }
+/** What to say after deleting, with [left] emails still there; null when only the password question is left. */
+internal fun deleteSummary(deleted: Int, left: Int, failed: List<MailDeleteFail>, error: String?, needPassword: Boolean): String? {
+    val why = error ?: failed.firstOrNull()?.error
     return when {
-        error == null && !needPassword -> done
-        deleted == 0 && failed.isEmpty() -> error
-        else -> listOfNotNull(done, error).joinToString(". ")
+        why == null && needPassword && deleted == 0 -> null
+        why == null -> if (deleted == 1) "Email deleted" else "$deleted emails deleted"
+        deleted == 0 -> "Couldn't delete: $why"
+        else -> "$deleted deleted, $left couldn't be: $why"
     }
 }
