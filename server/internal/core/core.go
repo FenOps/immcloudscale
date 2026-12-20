@@ -27,7 +27,7 @@ import (
 	"github.com/FenOps/immcloudscale/server/internal/wg"
 )
 
-const Version = "0.5.5"
+const Version = "0.5.6"
 
 const ncAdmin = "ics-admin"
 
