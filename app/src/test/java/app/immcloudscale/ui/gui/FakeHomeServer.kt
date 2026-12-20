@@ -65,6 +65,10 @@ class FakeHomeServer {
     /** The bodies of the requests that moved photos to the trash. */
     val deletes = CopyOnWriteArrayList<String>()
 
+    /** The bodies of the requests that deleted emails, and how they're answered. */
+    val mailDeletes = CopyOnWriteArrayList<String>()
+    @Volatile var onMailDelete: (String) -> MockResponse = { json("""{"deleted":1,"failed":[]}""") }
+
     fun shutdown() = server.shutdown()
 
     private data class Mail(val id: String, val account: String, val mailbox: String, val subject: String, val preview: String,
@@ -81,7 +85,7 @@ class FakeHomeServer {
         Mail("m6", "101", "camille.martin@gmail.com", "Weekly offers", "Up to 40% off this week only.", "news@shop.example", "Shop", 200),
     )
 
-    private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
+    fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
     private fun render(key: String, w: Int, h: Int, draw: (Painter) -> Unit) {
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         draw(Painter(Canvas(bmp), w.toFloat(), h.toFloat(), Random(abs(key.substringAfter(':').hashCode()))))
@@ -196,7 +200,11 @@ class FakeHomeServer {
                     "html":"<h2 style='font-family:sans-serif'>${m.subject}</h2><p style='font-family:sans-serif;font-size:16px'>${m.preview}</p><p style='font-family:sans-serif;font-size:16px'>Best,<br>${m.fromName}</p>",
                     "attachmentList":[${if (m.attachments > 0) """{"filename":"tax-return-2025.pdf","file_type":"application/pdf","size":1204000,"content_hash":"h1","inline":false}""" else ""}]}""")
             }
-            path == "/api/v1/me/mail/delete" -> json("""{"deleted":1,"failed":[]}""")
+            path == "/api/v1/me/mail/delete" -> {
+                val body = r.body.readUtf8()
+                mailDeletes += body
+                onMailDelete(body)
+            }
             path == "/api/v1/manage/features" -> json("""{"machineLearning":true,"memoryGB":3.2,"applying":false}""")
             path == "/api/v1/manage/invites" -> json("""[{"name":"nina","code":"Q4TR-7KXD","expires":"${Instant.now().plusSeconds(11 * 60)}","createdBy":"camille"}]""")
             path.startsWith("/api/v1/manage/users/") && path.endsWith("/pair") -> {

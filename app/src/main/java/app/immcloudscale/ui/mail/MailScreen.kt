@@ -2,7 +2,6 @@ package app.immcloudscale.ui.mail
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -44,6 +43,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -111,7 +111,7 @@ fun MailScreen(onOpen: (MailItem) -> Unit, onMailboxes: () -> Unit, onAccount: (
         Column(Modifier.fillMaxSize().padding(top = pad.calculateTopPadding())) {
             val status = st.status
             if (st.selected.isNotEmpty()) {
-                MailSelectionBar(st.selected.size, st.selected.size == st.items.size, vm::selectAll, vm::clearSelection) { confirmDelete = true }
+                MailSelectionBar(st.selected.size, st.selected.size == st.shown.size, st.deleting == null, vm::selectAll, vm::clearSelection) { confirmDelete = true }
             } else {
                 MailSearchBar(st.query.text, accountName, enabled = status?.accounts?.isNotEmpty() == true, onSearch = vm::search, onMailboxes = onMailboxes, onAccount = onAccount)
             }
@@ -126,6 +126,7 @@ fun MailScreen(onOpen: (MailItem) -> Unit, onMailboxes: () -> Unit, onAccount: (
                     action = "Add a mailbox", onAction = onMailboxes,
                 )
                 else -> {
+                    st.deleting?.let { (done, total) -> DeletingBar(done, total) }
                     Filters(st, status, vm)
                     MailList(st, vm, onOpen, bottomPadding)
                 }
@@ -135,7 +136,7 @@ fun MailScreen(onOpen: (MailItem) -> Unit, onMailboxes: () -> Unit, onAccount: (
 
     if (confirmDelete) {
         val n = st.selected.size
-        val boxes = st.items.filter { it.key() in st.selected }.map { it.mailbox }.distinct()
+        val boxes = st.shown.filter { it.key() in st.selected }.map { it.mailbox }.distinct()
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text(if (n == 1) "Delete 1 email?" else "Delete $n emails?") },
@@ -148,11 +149,16 @@ fun MailScreen(onOpen: (MailItem) -> Unit, onMailboxes: () -> Unit, onAccount: (
         val box = st.status?.accounts?.firstOrNull { it.id == id }?.email ?: "this mailbox"
         MailboxPasswordDialog(box, onDismiss = vm::dismissPassword) { vm.savePasswordAndDelete(id, it) }
     }
-    if (st.deleting) {
-        // Over everything while it runs, so nothing is tapped meanwhile.
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.2f)).clickable(enabled = false) {}, contentAlignment = Alignment.Center) {
-            CircularProgressIndicator()
-        }
+}
+
+@Composable
+internal fun DeletingBar(done: Int, total: Int) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Text(
+            "Deleting $done of $total… (you can leave this screen)", style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        LinearProgressIndicator(progress = { done / total.toFloat() }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
     }
 }
 
@@ -202,7 +208,7 @@ private fun MailSearchBar(query: String, accountName: String, enabled: Boolean, 
 }
 
 @Composable
-private fun MailSelectionBar(count: Int, all: Boolean, onSelectAll: () -> Unit, onClear: () -> Unit, onDelete: () -> Unit) {
+private fun MailSelectionBar(count: Int, all: Boolean, canDelete: Boolean, onSelectAll: () -> Unit, onClear: () -> Unit, onDelete: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 4.dp, vertical = 8.dp).height(56.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -212,7 +218,7 @@ private fun MailSelectionBar(count: Int, all: Boolean, onSelectAll: () -> Unit, 
         IconButton(onClick = if (all) onClear else onSelectAll) {
             Icon(if (all) Icons.Outlined.Deselect else Icons.Outlined.SelectAll, if (all) "Deselect all" else "Select all")
         }
-        IconButton(onClick = onDelete) { Icon(Icons.Outlined.Delete, "Delete") }
+        IconButton(onClick = onDelete, enabled = canDelete) { Icon(Icons.Outlined.Delete, "Delete") }
     }
 }
 
@@ -245,17 +251,18 @@ private fun Filters(st: MailState, status: MailStatus, vm: MailViewModel) {
 private fun MailList(st: MailState, vm: MailViewModel, onOpen: (MailItem) -> Unit, bottomPadding: PaddingValues) {
     val list = rememberLazyListState()
     val nearEnd by remember { derivedStateOf { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.let { it >= list.layoutInfo.totalItemsCount - 10 } == true } }
-    LaunchedEffect(nearEnd, st.items.size) { if (nearEnd) vm.loadMore() }
-    PullToRefreshBox(st.loading && st.items.isNotEmpty() && st.page <= 1, { vm.refresh(full = true) }, Modifier.fillMaxSize()) {
+    // Also when everything loaded so far was deleted: there's no row left to scroll to.
+    LaunchedEffect(nearEnd, st.items.size, st.page, st.shown.isEmpty()) { if (nearEnd || st.shown.isEmpty()) vm.loadMore() }
+    PullToRefreshBox(st.loading && st.shown.isNotEmpty() && st.page <= 1, { vm.refresh(full = true) }, Modifier.fillMaxSize()) {
         when {
-            st.items.isEmpty() && st.loading -> CenteredLoading()
-            st.items.isEmpty() && st.error != null -> Pullable { ErrorState(st.error, { vm.refresh(full = true) }) }
-            st.items.isEmpty() && st.query.text.isNotBlank() -> Pullable { EmptyState(Icons.Outlined.SearchOff, "No emails found", "Nothing matches \"${st.query.text}\".") }
-            st.items.isEmpty() -> Pullable {
+            st.shown.isEmpty() && (st.loading || (st.more && st.error == null)) -> CenteredLoading()
+            st.shown.isEmpty() && st.error != null -> Pullable { ErrorState(st.error, { vm.refresh(full = true) }) }
+            st.shown.isEmpty() && st.query.text.isNotBlank() -> Pullable { EmptyState(Icons.Outlined.SearchOff, "No emails found", "Nothing matches \"${st.query.text}\".") }
+            st.shown.isEmpty() -> Pullable {
                 EmptyState(Icons.Outlined.Mail, "No emails yet", "Your mail is being copied to the NAS. A big mailbox can take a few hours the first time.")
             }
             else -> LazyColumn(state = list, contentPadding = PaddingValues(bottom = bottomPadding.calculateBottomPadding() + 16.dp)) {
-                items(st.items, key = { it.key() }) { m ->
+                items(st.shown, key = { it.key() }) { m ->
                     val selected = m.key() in st.selected
                     MailRow(
                         m, selected, showMailbox = st.query.account == null && (st.status?.accounts?.size ?: 0) > 1, onToggle = { vm.toggle(m) },

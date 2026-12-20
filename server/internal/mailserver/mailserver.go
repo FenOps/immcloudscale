@@ -66,22 +66,17 @@ func Delete(ctx context.Context, a Account, msgs []Message) ([]error, error) {
 			}
 			continue
 		}
-		for _, i := range idx {
-			if ctx.Err() != nil {
-				results[i] = ctx.Err() // what was done so far still counts
-				continue
-			}
-			results[i] = deleteOne(c, msgs[i].MessageID, folder, trash)
-		}
+		deleteIn(ctx, c, msgs, idx, results, folder, trash)
 	}
 	findMoved(ctx, c, msgs, results, folders, trash)
 	return results, nil
 }
 
 // findMoved looks through the other folders for messages that weren't where they were archived (moved since).
-// Each folder is opened once. Only a message that's in none of them counts as already deleted: one in a folder
-// that couldn't be opened, or not looked for before time ran out, stays an error.
-func findMoved(ctx context.Context, c *client.Client, msgs []Message, results []error, folders []string, trash string) {
+// Each folder is opened once; after "All Mail" only Spam can hold more. Only a message that's in none of them
+// counts as already deleted: one in a folder that couldn't be opened, or not looked for before time ran out,
+// stays an error.
+func findMoved(ctx context.Context, c *client.Client, msgs []Message, results []error, folders []folder, trash string) {
 	var missing []int
 	for i := range msgs {
 		if errors.Is(results[i], errNotFound) {
@@ -89,34 +84,21 @@ func findMoved(ctx context.Context, c *client.Client, msgs []Message, results []
 		}
 	}
 	var unreadable []string
+	searchedAll, spamMarked := false, slices.ContainsFunc(folders, func(f folder) bool { return f.spam })
 	for _, f := range folders {
-		if len(missing) == 0 {
+		if len(missing) == 0 || ctx.Err() != nil {
 			break
 		}
-		if ctx.Err() != nil {
-			break
-		}
-		if strings.EqualFold(f, trash) {
+		if strings.EqualFold(f.name, trash) || (searchedAll && !f.spam) {
 			continue
 		}
-		if _, err := c.Select(f, false); err != nil {
-			unreadable = append(unreadable, f)
+		if _, err := c.Select(f.name, false); err != nil {
+			unreadable = append(unreadable, f.name)
 			continue
 		}
-		still := missing[:0:0]
-		for _, i := range missing {
-			if ctx.Err() != nil {
-				still = append(still, i)
-				continue
-			}
-			err := deleteOne(c, msgs[i].MessageID, f, trash)
-			if errors.Is(err, errNotFound) {
-				still = append(still, i)
-			} else {
-				results[i] = err // found here: deleted, or the error doing it
-			}
-		}
-		missing = still
+		deleteIn(ctx, c, msgs, missing, results, f.name, trash)
+		missing = slices.DeleteFunc(missing, func(i int) bool { return !errors.Is(results[i], errNotFound) })
+		searchedAll = searchedAll || (f.all && spamMarked)
 	}
 	for _, i := range missing {
 		switch {
@@ -166,22 +148,36 @@ func connect(ctx context.Context, a Account) (*client.Client, error) {
 	return c, nil
 }
 
+// folder is one of the mailbox's folders. all marks the one that holds every message except spam and trash
+// (Gmail's "All Mail").
+type folder struct {
+	name      string
+	all, spam bool
+}
+
 // trashFolder is the mailbox's Trash: the one marked \Trash (Gmail's "[Gmail]/Trash" in any language),
 // else a top-level folder with a usual name. "" when there's none; an error when the folders couldn't be listed.
-func trashFolder(c *client.Client) (string, []string, error) {
+// The folders come with the one holding all messages first.
+func trashFolder(c *client.Client) (string, []folder, error) {
 	ch := make(chan *imap.MailboxInfo, 50)
 	done := make(chan error, 1)
 	go func() { done <- c.List("", "*", ch) }()
 	var named, marked string
-	var all []string
+	var all []folder
 	for m := range ch {
-		if !slices.ContainsFunc(m.Attributes, func(a string) bool { return strings.EqualFold(a, imap.NoSelectAttr) }) {
-			all = append(all, m.Name)
+		has := func(attr string) bool {
+			return slices.ContainsFunc(m.Attributes, func(a string) bool { return strings.EqualFold(a, attr) })
 		}
-		for _, attr := range m.Attributes {
-			if strings.EqualFold(attr, imap.TrashAttr) && marked == "" {
-				marked = m.Name
+		if !has(imap.NoSelectAttr) {
+			f := folder{name: m.Name, all: has(imap.AllAttr), spam: has(imap.JunkAttr)}
+			if f.all {
+				all = slices.Insert(all, 0, f)
+			} else {
+				all = append(all, f)
 			}
+		}
+		if has(imap.TrashAttr) && marked == "" {
+			marked = m.Name
 		}
 		n := strings.ToLower(m.Name)
 		if p := strings.ToLower(m.Delimiter); p != "" && strings.HasPrefix(n, "inbox"+p) {
@@ -200,13 +196,71 @@ func trashFolder(c *client.Client) (string, []string, error) {
 	return named, all, nil
 }
 
-// find is the UIDs in the selected folder whose Message-ID is exactly [messageID]. (SEARCH HEADER matches
-// parts of words, so its answer is checked against each message's own Message-ID.)
-func find(c *client.Client, messageID string) ([]uint32, error) {
-	want := normID(messageID)
-	crit := imap.NewSearchCriteria()
-	crit.Header.Add("Message-ID", "<"+want+">")
-	uids, err := c.UidSearch(crit)
+// groupSize is how many messages are looked for and moved in one go: one by one, a few dozen take minutes.
+const groupSize = 25
+
+// deleteIn deletes the messages at idx that are in the selected folder, and sets their results.
+func deleteIn(ctx context.Context, c *client.Client, msgs []Message, idx []int, results []error, folder, trash string) {
+	for group := range slices.Chunk(idx, groupSize) {
+		if ctx.Err() != nil {
+			for _, i := range group {
+				results[i] = ctx.Err() // what was done so far still counts
+			}
+			continue
+		}
+		err := deleteGroup(c, msgs, group, results, folder, trash)
+		if err == nil {
+			continue
+		}
+		if len(group) == 1 || c.State() != imap.SelectedState {
+			for _, i := range group {
+				results[i] = err
+			}
+			continue
+		}
+		// One message may hold up the rest, or the server can't search for several: try each on its own.
+		for _, i := range group {
+			if results[i] = ctx.Err(); results[i] == nil {
+				if err := deleteGroup(c, msgs, []int{i}, results, folder, trash); err != nil {
+					results[i] = err
+				}
+			}
+		}
+	}
+}
+
+// deleteGroup deletes one group: nil or errNotFound for each message, or an error for the group.
+func deleteGroup(c *client.Client, msgs []Message, group []int, results []error, folder, trash string) error {
+	var ids []string
+	for _, i := range group {
+		ids = append(ids, normID(msgs[i].MessageID))
+	}
+	found, err := find(c, ids)
+	if err != nil {
+		return fmt.Errorf("finding it on the mail server: %w", err)
+	}
+	var uids []uint32
+	for _, u := range found {
+		uids = append(uids, u...)
+	}
+	if len(uids) > 0 {
+		if err := remove(c, uids, folder, trash); err != nil {
+			return err
+		}
+	}
+	for n, i := range group {
+		results[i] = nil
+		if len(found[ids[n]]) == 0 {
+			results[i] = errNotFound
+		}
+	}
+	return nil
+}
+
+// find is the UIDs in the selected folder of the messages whose Message-ID is exactly one of [ids], by
+// Message-ID. (SEARCH HEADER matches parts of words, so its answer is checked against each message's own.)
+func find(c *client.Client, ids []string) (map[string][]uint32, error) {
+	uids, err := c.UidSearch(anyOf(ids))
 	if err != nil || len(uids) == 0 {
 		return nil, err
 	}
@@ -215,23 +269,32 @@ func find(c *client.Client, messageID string) ([]uint32, error) {
 	ch := make(chan *imap.Message, len(uids))
 	done := make(chan error, 1)
 	go func() { done <- c.UidFetch(set, []imap.FetchItem{imap.FetchUid, imap.FetchEnvelope}, ch) }()
-	var exact []uint32
+	found := map[string][]uint32{}
 	for m := range ch {
-		if m.Envelope != nil && normID(m.Envelope.MessageId) == want {
-			exact = append(exact, m.Uid)
+		if m.Envelope == nil {
+			continue
+		}
+		if id := normID(m.Envelope.MessageId); slices.Contains(ids, id) {
+			found[id] = append(found[id], m.Uid)
 		}
 	}
-	return exact, <-done
+	return found, <-done
 }
 
-func deleteOne(c *client.Client, messageID, folder, trash string) error {
-	uids, err := find(c, messageID)
-	if err != nil {
-		return fmt.Errorf("finding it on the mail server: %w", err)
+// anyOf searches for any of the Message-IDs. OR takes two keys, so they're split in halves.
+func anyOf(ids []string) *imap.SearchCriteria {
+	crit := imap.NewSearchCriteria()
+	if len(ids) == 1 {
+		crit.Header.Add("Message-ID", "<"+ids[0]+">")
+		return crit
 	}
-	if len(uids) == 0 {
-		return errNotFound
-	}
+	half := len(ids) / 2
+	crit.Or = [][2]*imap.SearchCriteria{{anyOf(ids[:half]), anyOf(ids[half:])}}
+	return crit
+}
+
+// remove takes messages out of the selected folder: to the Trash when there is one, else for good.
+func remove(c *client.Client, uids []uint32, folder, trash string) error {
 	set := new(imap.SeqSet)
 	set.AddNum(uids...)
 	move, _ := c.Support("MOVE")

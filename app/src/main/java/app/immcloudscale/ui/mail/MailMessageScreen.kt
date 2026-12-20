@@ -65,6 +65,7 @@ import app.immcloudscale.ui.components.LetterAvatar
 import app.immcloudscale.ui.components.formatBytes
 import app.immcloudscale.ui.files.openLocalFile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -76,8 +77,6 @@ import java.time.format.FormatStyle
 /** The message opened from the mail list (set just before navigating). */
 object MailSession {
     var item: MailItem? = null
-    /** Deleted from the message screen: the list takes them out when it's shown again. */
-    val deleted = mutableListOf<Pair<String, String>>()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -111,7 +110,7 @@ fun MailMessageScreen(onBack: () -> Unit) {
             try {
                 val r = g.mail.delete(listOf(item.account to item.id))
                 if (r.failed.isEmpty()) {
-                    MailSession.deleted += item.account to item.id
+                    MailDeletion.hidden.update { it + item.key() }
                     onBack()
                 } else snack.showSnackbar("Couldn't delete: ${r.failed.first().error}")
             } catch (e: Exception) {
