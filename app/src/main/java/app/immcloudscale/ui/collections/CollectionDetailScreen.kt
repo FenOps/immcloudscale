@@ -1,5 +1,6 @@
 package app.immcloudscale.ui.collections
 
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -25,14 +27,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -43,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -52,10 +58,13 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import app.immcloudscale.data.immich.AssetQuery
 import app.immcloudscale.graph
 import app.immcloudscale.ui.components.RemoteImage
@@ -63,7 +72,10 @@ import app.immcloudscale.ui.components.SectionHeader
 import app.immcloudscale.ui.components.graphViewModel
 import app.immcloudscale.ui.photos.AssetBrowser
 import app.immcloudscale.ui.photos.AssetListViewModel
-
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 fun CollectionTarget.query(): AssetQuery = when (this) {
     CollectionTarget.Favorites -> AssetQuery.Favorites
     CollectionTarget.Archive -> AssetQuery.Archive
@@ -94,6 +106,11 @@ fun AssetQuery.key(): String = when (this) {
 fun CollectionDetailScreen(query: AssetQuery, title: String, onBack: () -> Unit, onOpenViewer: () -> Unit) {
     val vm = graphViewModel(query.key()) { AssetListViewModel(it, query) }
     val st by vm.state.collectAsStateWithLifecycle()
+    val g = LocalContext.current.graph
+    val person = query as? AssetQuery.Person
+    val renamed by PersonNames.renamed.collectAsStateWithLifecycle()
+    val shown = person?.let { renamed[it.id] } ?: title
+    var naming by rememberSaveable { mutableStateOf(false) }
     val (emptyTitle, emptyBody) = when (query) {
         AssetQuery.Favorites -> "No favorites yet" to "Tap the heart on a photo to add it here"
         AssetQuery.Archive -> "Nothing archived" to "Archive photos to hide them from your Photos view without deleting them"
@@ -110,8 +127,14 @@ fun CollectionDetailScreen(query: AssetQuery, title: String, onBack: () -> Unit,
             TopAppBar(
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
                 title = {
-                    Column {
-                        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Column(
+                        if (person != null) Modifier.heightIn(min = 48.dp)
+                            .clickable(onClickLabel = if (shown.isBlank()) "Add a name" else "Change name", role = Role.Button) { naming = true }
+                        else Modifier,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        if (person != null && shown.isBlank()) Text("Add a name", color = MaterialTheme.colorScheme.primary, maxLines = 1)
+                        else Text(shown, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (st.assets.isNotEmpty()) Text(
                             "${st.assets.size}${if (st.endReached) "" else "+"} items",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -120,9 +143,65 @@ fun CollectionDetailScreen(query: AssetQuery, title: String, onBack: () -> Unit,
                 },
                 actions = {
                     if (query == AssetQuery.Trash && st.assets.isNotEmpty()) TextButton(onClick = vm::emptyTrash) { Text("Empty trash") }
+                    if (person != null) IconButton(onClick = { naming = true }) { Icon(Icons.Outlined.Edit, if (shown.isBlank()) "Add a name" else "Change name") }
                 },
             )
         },
+    )
+    if (person != null && naming) PersonNameDialog(shown, onDismiss = { naming = false }, scope = vm.viewModelScope) { name ->
+        g.immich.renamePerson(person.id, name)
+        PersonNames.renamed.update { it + (person.id to name) }
+        naming = false
+    }
+}
+
+/** Names a person found by face recognition. Stays open with the reason when the server says no. */
+@Composable
+fun PersonNameDialog(
+    current: String,
+    onDismiss: () -> Unit,
+    scope: CoroutineScope = rememberCoroutineScope(), // the screen's, so turning the phone doesn't drop a save half-way
+    onSave: suspend (String) -> Unit,
+) {
+    var name by rememberSaveable { mutableStateOf(current) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    // An empty name takes a wrong one away again.
+    val canSave = name.trim() != current && !saving
+    fun save() {
+        if (!canSave) return
+        saving = true
+        scope.launch {
+            try {
+                onSave(name.trim())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = "Couldn't save the name. ${e.message.orEmpty()}".trim()
+            }
+            saving = false
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text(if (current.isBlank()) "Add a name" else "Change name") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    name, { name = it; error = null }, label = { Text("Name") }, singleLine = true, enabled = !saving,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { save() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp)) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = canSave, onClick = ::save) { Text(if (saving) "Saving…" else "Save") }
+        },
+        dismissButton = { TextButton(enabled = !saving, onClick = onDismiss) { Text("Cancel") } },
     )
 }
 
@@ -132,6 +211,7 @@ fun SearchScreen(onBack: () -> Unit, onSearch: (String) -> Unit, onOpen: (Collec
     val g = LocalContext.current.graph
     val vm = graphViewModel { CollectionsViewModel(it) }
     val st by vm.state.collectAsStateWithLifecycle()
+    val renamed by PersonNames.renamed.collectAsStateWithLifecycle()
     var text by rememberSaveable { mutableStateOf("") }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
@@ -169,10 +249,15 @@ fun SearchScreen(onBack: () -> Unit, onSearch: (String) -> Unit, onOpen: (Collec
                 item { SectionHeader("People") }
                 item {
                     LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        items(st.people, key = { it.id }) { p ->
+                        items(st.people, key = { it.id }) { person ->
+                            val p = person.copy(name = renamed[person.id] ?: person.name)
                             Column(Modifier.width(72.dp).clickable { onOpen(CollectionTarget.Person(p)) }, horizontalAlignment = Alignment.CenterHorizontally) {
                                 RemoteImage(g.immich.personThumbnailUrl(p.id), p.id, Modifier.size(72.dp).clip(CircleShape))
-                                Text(p.name.ifBlank { "Add a name" }, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+                                Text(
+                                    p.name.ifBlank { "Add a name" }, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                    color = if (p.name.isBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                )
                             }
                         }
                     }

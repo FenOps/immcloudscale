@@ -85,6 +85,11 @@ data class CollectionsState(
     val error: String? = null,
 )
 
+/** Names given to people in this run of the app, shown straight away on the screens that listed them before. */
+object PersonNames {
+    val renamed = MutableStateFlow<Map<String, String>>(emptyMap())
+}
+
 class CollectionsViewModel(private val g: AppGraph) : ViewModel() {
     private val _state = MutableStateFlow(CollectionsState())
     val state = _state.asStateFlow()
@@ -100,6 +105,8 @@ class CollectionsViewModel(private val g: AppGraph) : ViewModel() {
             val people = async { runCatching { g.immich.people() } }
             val places = async { runCatching { g.immich.places() } }
             val a = albums.await()
+            // The server's names are the latest now (also ones given in Immich's own web page since).
+            people.await().getOrNull()?.let { found -> PersonNames.renamed.update { it - found.map(PersonDto::id).toSet() } }
             _state.value = CollectionsState(
                 albums = a.getOrDefault(emptyList()).filter { !it.shared },
                 shared = shared.await().getOrDefault(emptyList()),
@@ -175,6 +182,7 @@ fun CollectionsContent(
     onRefresh: () -> Unit,
     bottomPadding: PaddingValues,
 ) {
+    val renamed by PersonNames.renamed.collectAsStateWithLifecycle()
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("Collections") },
@@ -208,7 +216,8 @@ fun CollectionsContent(
                         Column {
                             SectionHeader("People", start = 4.dp)
                             LazyRow(Modifier.bleed(12.dp), contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                                items(st.people, key = { it.id }) { p ->
+                                items(st.people, key = { it.id }) { person ->
+                                    val p = person.copy(name = renamed[person.id] ?: person.name)
                                     Column(
                                         Modifier.width(76.dp).clickable { onOpen(CollectionTarget.Person(p)) },
                                         horizontalAlignment = Alignment.CenterHorizontally,

@@ -123,7 +123,7 @@ private fun NavHostController.openCollection(t: CollectionTarget) {
         CollectionTarget.Trash -> Triple("trash", "", "Trash")
         CollectionTarget.Videos -> Triple("videos", "", "Videos")
         is CollectionTarget.Album -> Triple("album", t.album.id, t.album.albumName)
-        is CollectionTarget.Person -> Triple("person", t.person.id, t.person.name.ifBlank { "Unnamed person" })
+        is CollectionTarget.Person -> Triple("person", t.person.id, t.person.name) // blank: the screen offers "Add a name"
         is CollectionTarget.Place -> Triple("place", t.city, t.city)
         CollectionTarget.Duplicates, CollectionTarget.LockedFolder, CollectionTarget.PhoneOnly, CollectionTarget.PhoneTrash -> return
     }
