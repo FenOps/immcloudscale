@@ -147,8 +147,8 @@ class MailViewModel(private val g: AppGraph) : ViewModel() {
                 } else error = e.message ?: "Couldn't delete"
             } finally {
                 MailDeletion.hidden.update { it - left }
-                MailDeletion.progress.value = null
                 MailDeletion.finished.value = MailDeletion.Result(deleted, left, needPassword, deleteSummary(deleted, left.size, failed, error, needPassword != null))
+                MailDeletion.progress.value = null
             }
         }
     }
