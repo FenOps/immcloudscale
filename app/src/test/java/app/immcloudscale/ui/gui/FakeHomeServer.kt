@@ -56,6 +56,9 @@ class FakeHomeServer {
         server.start()
     }
 
+    /** The bodies of the requests that named a person. */
+    val renames = CopyOnWriteArrayList<String>()
+
     /** The bodies of the requests that moved photos to the trash. */
     val deletes = CopyOnWriteArrayList<String>()
 
@@ -135,6 +138,11 @@ class FakeHomeServer {
                 """{"id":"p$i","name":"$n","isHidden":false}"""
             }.joinToString(",") + """],"total":6}""")
             path == "/api/search/cities" -> json("[" + listOf("a10", "a20", "a30", "a37").joinToString(",") { id -> assetJson(assets.first { it.id == id }) } + "]")
+            r.method == "PUT" && path.startsWith("/api/people/") -> {
+                val body = r.body.readUtf8()
+                renames += body
+                json("""{"id":"${path.substringAfterLast('/')}","name":${Regex("\"name\":(\"[^\"]*\")").find(body)?.groupValues?.get(1) ?: "\"\""},"isHidden":false}""")
+            }
             path.startsWith("/api/people/") && path.endsWith("/thumbnail") -> jpeg("person:" + path.split("/")[3])
             r.method == "DELETE" && path == "/api/assets" -> { deletes += r.body.readUtf8(); MockResponse().setResponseCode(204) }
             path.startsWith("/api/assets/") && path.endsWith("/thumbnail") -> {

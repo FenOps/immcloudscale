@@ -86,6 +86,14 @@ class LibraryRefreshTest {
         assertEquals(1, home.deletes.size)
     }
 
+    @Test fun namingAPersonSavesItOnTheServer() {
+        runBlocking { graph.settings.update { it.copy(immichUrl = home.base, immichToken = "demo", immichTokenIsApiKey = true) } }
+        val p = runBlocking { graph.immich.renamePerson("p4", "Nina") }
+        assertEquals("Nina", p.name)
+        assertEquals(1, home.renames.size)
+        assertTrue("\"name\":\"Nina\"" in home.renames[0])
+    }
+
     private fun idle() = shadowOf(Looper.getMainLooper()).idle()
 
     private fun waitFor(condition: () -> Boolean) {

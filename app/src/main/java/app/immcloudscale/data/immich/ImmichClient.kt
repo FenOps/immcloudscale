@@ -133,6 +133,7 @@ class ImmichClient(
     suspend fun albums(): List<AlbumDto> = parse(call("GET", "/albums"))
     suspend fun sharedAlbums(): List<AlbumDto> = parse(call("GET", "/albums?shared=true"))
     suspend fun people(): List<PersonDto> = parse<PeopleResponse>(call("GET", "/people")).people.filter { !it.isHidden }
+    suspend fun renamePerson(id: String, name: String): PersonDto = parse(call("PUT", "/people/$id", buildJsonObject { put("name", name) }))
     /** One representative asset per city: Immich's "Places". */
     suspend fun places(): List<AssetDto> = parse(call("GET", "/search/cities"))
     suspend fun memories(): List<MemoryDto> =
