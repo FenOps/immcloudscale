@@ -4,12 +4,17 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -21,19 +26,23 @@ import androidx.compose.material.icons.outlined.Mail
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -47,6 +56,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -64,6 +75,7 @@ import app.immcloudscale.ui.components.SectionHeader
 import app.immcloudscale.ui.components.formatAgo
 import app.immcloudscale.ui.components.formatBytes
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.Instant
 
@@ -95,6 +107,9 @@ fun MailboxesScreen(onBack: () -> Unit) {
     var removing by remember { mutableStateOf<Mailbox?>(null) }
     var password by remember { mutableStateOf<Mailbox?>(null) }
     var assigning by remember { mutableStateOf<Mailbox?>(null) }
+    var following by remember { mutableStateOf<Mailbox?>(null) }
+    var passwordToFollow by remember { mutableStateOf(false) } // the password is asked for to turn following on
+    var removingHeld by remember { mutableStateOf<Mailbox?>(null) }
     var busy by remember { mutableStateOf(false) }
 
     suspend fun load() {
@@ -112,6 +127,15 @@ fun MailboxesScreen(onBack: () -> Unit) {
             busy = false
         }
         load()
+    }
+    // A check runs on the NAS after following is turned on: show its result when it's done.
+    val checking = status?.accounts.orEmpty().any { it.followDeletes && it.followChecked == null }
+    LaunchedEffect(checking) {
+        var polls = 0
+        while (checking) {
+            delay(if (polls++ < 60) 5_000 else 30_000) // a big mailbox takes a while
+            load()
+        }
     }
     LaunchedEffect(Unit) {
         load()
@@ -153,6 +177,14 @@ fun MailboxesScreen(onBack: () -> Unit) {
                             if (!m.deletesOnServer) DropdownMenuItem(text = { Text("Enter password (to delete on the mail server)") }, onClick = { close(); password = m })
                             DropdownMenuItem(text = { Text("Remove from NAS", color = MaterialTheme.colorScheme.error) }, onClick = { close(); removing = m })
                         }
+                        FollowDeletesRow(m, enabled = !busy, onRemoveHeld = { removingHeld = m }) { on ->
+                            when {
+                                !on -> act("Off: the NAS keeps everything from now on. Emails already removed don't come back.") { g.mail.follow(m.id, false) }
+                                !m.deletesOnServer -> { password = m; passwordToFollow = true } // the NAS signs in to the mailbox to see what's there
+                                else -> following = m
+                            }
+                        }
+                        HorizontalDivider(Modifier.padding(start = 56.dp))
                     }
                     if (s.unassigned.isNotEmpty()) {
                         item { SectionHeader("Not given to anyone") }
@@ -188,7 +220,48 @@ fun MailboxesScreen(onBack: () -> Unit) {
         )
     }
     password?.let { m ->
-        MailboxPasswordDialog(m.email, onDismiss = { password = null }) { p -> password = null; act("Saved: deleting now also deletes on the mail server") { g.mail.setPassword(m.id, p) } }
+        if (passwordToFollow) {
+            MailboxPasswordDialog(
+                m.email, onDismiss = { password = null; passwordToFollow = false },
+                reason = "check which emails you've deleted in ${providerOf(m.email)}. Deleting an email in this app will then also delete it there",
+                confirm = "Save and continue",
+            ) { p ->
+                password = null; passwordToFollow = false
+                act { g.mail.setPassword(m.id, p); following = m }
+            }
+        } else {
+            MailboxPasswordDialog(m.email, onDismiss = { password = null }) { p -> password = null; act("Saved: deleting now also deletes on the mail server") { g.mail.setPassword(m.id, p) } }
+        }
+    }
+    following?.let { m ->
+        ConfirmFollowDeletes(m, onDismiss = { following = null }) {
+            following = null
+            act("On: comparing with ${m.email} now") { g.mail.follow(m.id, true) }
+        }
+    }
+    removingHeld?.let { m ->
+        val n = m.followPending
+        val where = providerOf(m.email)
+        AlertDialog(
+            onDismissRequest = { removingHeld = null },
+            title = { Text("Remove ${emails(n)} from your NAS?") },
+            text = {
+                Text(
+                    "${emails(n)} on your NAS are no longer in ${m.email}. That's more than usual, so they were kept.\n\n" +
+                        "If you did delete them in $where, remove them. If not, keep them: $where may be hiding some mail from the NAS." +
+                        if (MailProvider.of(m.email) == MailProvider.Gmail) {
+                            "\n\nIn Gmail, open Settings > Forwarding and POP/IMAP and set Folder size limits to \"Do not limit\"."
+                        } else "",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { removingHeld = null; act("Removing them now") { g.mail.follow(m.id, true, n) } },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text("Remove ${"%,d".format(n)}") }
+            },
+            dismissButton = { TextButton(onClick = { removingHeld = null }) { Text("Keep them") } },
+        )
     }
     assigning?.let { m ->
         AlertDialog(
@@ -240,6 +313,76 @@ private fun MailboxRow(m: Mailbox, action: (@Composable () -> Unit)? = null, men
                 DropdownMenu(open, { open = false }) { menu { open = false } }
             }
         },
+    )
+}
+
+/** What to call the mailbox's provider: "Gmail" for Google addresses, else its domain. */
+internal fun providerOf(email: String): String =
+    MailProvider.of(email).let { if (it == MailProvider.Other) email.substringAfterLast('@').lowercase() else it.label }
+
+private fun emails(n: Int) = "%,d ".format(n) + if (n == 1) "email" else "emails"
+
+/** The switch for taking out of the NAS what's deleted in the mailbox itself, with how the last check went. */
+@Composable
+internal fun FollowDeletesRow(m: Mailbox, enabled: Boolean = true, onRemoveHeld: () -> Unit = {}, onChange: (Boolean) -> Unit) {
+    val checked = m.followChecked?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+    val where = providerOf(m.email)
+    val held = m.followDeletes && m.followPending > 0
+    val comparing = m.followDeletes && !held && m.followError == null && checked == null
+    Column {
+        ListItem(
+            leadingContent = { Spacer(Modifier.width(24.dp)) },
+            headlineContent = { Text("Remove emails I delete in $where") },
+            supportingContent = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (comparing) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                    Text(
+                        when {
+                            !m.followDeletes -> "Off: the NAS keeps a copy of every email, even ones you delete in $where"
+                            held -> "${emails(m.followPending)} no longer in $where. That's more than usual, so the NAS kept them."
+                            m.followError != null -> "Couldn't check just now. It will try again in a few hours."
+                            comparing -> "Comparing with $where… A big mailbox can take a while. You can leave this page."
+                            else -> "Last compared ${formatAgo(checked!!)}" +
+                                if (m.followRemoved > 0) " · removed ${"%,d".format(m.followRemoved)} from NAS" else " · nothing to remove"
+                        },
+                        color = if (held) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            trailingContent = { Switch(checked = m.followDeletes, onCheckedChange = null, enabled = enabled) },
+            modifier = Modifier.toggleable(value = m.followDeletes, enabled = enabled, role = Role.Switch, onValueChange = onChange),
+        )
+        if (held) {
+            OutlinedButton(onClick = onRemoveHeld, enabled = enabled, modifier = Modifier.padding(start = 56.dp, bottom = 8.dp)) {
+                Text("Review ${emails(m.followPending)}")
+            }
+        }
+    }
+}
+
+/** Turning it on can't be undone for what it removes: says so first, and that the NAS stops being a backup. */
+@Composable
+internal fun ConfirmFollowDeletes(m: Mailbox, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    val where = providerOf(m.email)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Remove deleted emails from your NAS?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "The NAS will no longer be a backup of $where: if an email is deleted there by mistake, the NAS can't bring it back.",
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "About every 6 hours the NAS checks ${m.email} and removes emails that are gone from it (deleted, in Trash or Spam). " +
+                        "The first check also removes emails you deleted earlier. Archived emails stay.",
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Turn on and remove") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
 

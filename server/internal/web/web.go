@@ -194,6 +194,19 @@ func (h *Handler) Routes() http.Handler {
 			writeMailErr(w, h.S.PauseMail(r.Context(), u.Name, id, in.Paused))
 		}
 	}))
+	mux.Handle("POST /api/v1/me/mail/accounts/{id}/follow", h.deviceAuth(false, func(w http.ResponseWriter, r *http.Request, u state.User) {
+		var in struct {
+			On    bool
+			Allow int // removals the person agreed to after a check held them back
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		id, ok := mailID(w, r.PathValue("id"))
+		if ok {
+			writeMailErr(w, h.S.SetMailFollow(r.Context(), u.Name, id, in.On, in.Allow))
+		}
+	}))
 	mux.Handle("POST /api/v1/me/mail/accounts/{id}/password", h.deviceAuth(false, func(w http.ResponseWriter, r *http.Request, u state.User) {
 		var in struct{ Password string }
 		if !readJSON(w, r, &in) {

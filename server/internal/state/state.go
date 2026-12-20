@@ -125,6 +125,14 @@ type MailAccount struct {
 	IMAPSecurity string `json:"imapSecurity,omitempty"`
 	IMAPLogin    string `json:"imapLogin,omitempty"`
 	IMAPPassword string `json:"imapPassword,omitempty"`
+	// Take out of the archive what's no longer in the mailbox (deleted in Gmail's own app, for example).
+	FollowDeletes bool      `json:"followDeletes,omitempty"`
+	FollowChecked time.Time `json:"followChecked,omitzero"`
+	FollowRemoved int       `json:"followRemoved,omitempty"` // by the last check
+	FollowError   string    `json:"followError,omitempty"`   // why the last check didn't happen
+	FollowPending int       `json:"followPending,omitempty"` // removals the last check held back as too many
+	FollowAllowed int       `json:"followAllowed,omitempty"` // how many of them the person let the next check remove
+	FollowGen     int       `json:"followGen,omitempty"`     // counts turning on and off: a check started before stops
 }
 
 // GoogleAccount is a Google account whose Drive is copied into a person's files.

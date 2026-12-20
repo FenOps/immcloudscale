@@ -336,14 +336,20 @@ fun mailDate(iso: String, zone: ZoneId = ZoneId.systemDefault(), now: Instant = 
 
 /** Asks once for a mailbox's password, so the server can delete on the mail server too. */
 @Composable
-fun MailboxPasswordDialog(mailbox: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+fun MailboxPasswordDialog(
+    mailbox: String,
+    onDismiss: () -> Unit,
+    reason: String = "delete emails on the mail server too",
+    confirm: String = "Save and delete",
+    onSave: (String) -> Unit,
+) {
     var pass by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Password for $mailbox") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("This mailbox was added in the archive's own page, so your server doesn't have its password yet. It needs it once to delete emails on the mail server too.")
+                Text("Your server doesn't have this mailbox's password yet. It needs it once to $reason.")
                 Text("For Gmail, Yahoo and iCloud, use an app password.", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(
                     pass, { pass = it }, label = { Text("Password") }, singleLine = true,
@@ -352,7 +358,7 @@ fun MailboxPasswordDialog(mailbox: String, onDismiss: () -> Unit, onSave: (Strin
                 )
             }
         },
-        confirmButton = { TextButton(onClick = { onSave(pass) }, enabled = pass.isNotBlank()) { Text("Save and delete") } },
+        confirmButton = { TextButton(onClick = { onSave(pass) }, enabled = pass.isNotBlank()) { Text(confirm) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

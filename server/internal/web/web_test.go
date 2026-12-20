@@ -406,3 +406,29 @@ func TestMailNeedsAPhoneAndSaysWhenItIsntSetUp(t *testing.T) {
 		t.Fatalf("a member gave out a mailbox: %d", c)
 	}
 }
+
+func TestFollowingDeletionsIsOnlyForTheOwnerWithAPassword(t *testing.T) {
+	s, h := newServerAndHandler(t)
+	s.Store.Update(func(st *state.State) error {
+		st.Devices = []state.Device{{ID: "dev_a", User: "camille", TokenHash: hashForTest("secret")}}
+		st.Mail = []state.MailAccount{{ID: 7, Person: "camille", Email: "camille@gmail.com"}, {ID: 8, Person: "tom", Email: "tom@gmail.com"}}
+		return nil
+	})
+	follow := func(id, body string) int {
+		r := httptest.NewRequest("POST", "/api/v1/me/mail/accounts/"+id+"/follow", strings.NewReader(body))
+		r.Header.Set("Authorization", "Device dev_a:secret")
+		r.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec.Code
+	}
+	if c := follow("8", `{"on":true}`); c != 404 {
+		t.Fatalf("someone else's mailbox: %d", c)
+	}
+	if c := follow("7", `{"on":true}`); c != 409 {
+		t.Fatalf("no mailbox password: %d", c)
+	}
+	if c := follow("7", `{"on":false}`); c != 204 {
+		t.Fatalf("turning off: %d", c)
+	}
+}

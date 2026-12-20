@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/mail"
 	"slices"
 	"strings"
@@ -31,6 +32,20 @@ func (s *Server) checkMailbox(ctx context.Context, a mailserver.Account) error {
 		return s.MailCheck(ctx, a)
 	}
 	return mailserver.Check(ctx, a)
+}
+
+func (s *Server) messageIDsOnServer(ctx context.Context, a mailserver.Account) (mailserver.Contents, error) {
+	if s.MailIDs != nil {
+		return s.MailIDs(ctx, a)
+	}
+	return mailserver.MessageIDs(ctx, a)
+}
+
+func (s *Server) stillOnServer(ctx context.Context, a mailserver.Account, ids []string) (map[string]bool, error) {
+	if s.MailStillThere != nil {
+		return s.MailStillThere(ctx, a, ids)
+	}
+	return mailserver.StillThere(ctx, a, ids)
 }
 
 func (s *Server) deleteOnServer(ctx context.Context, a mailserver.Account, msgs []mailserver.Message) ([]error, error) {
@@ -103,6 +118,12 @@ type MailAccountStatus struct {
 	Error    string    `json:"error,omitempty"`
 	// Whether the server can delete from the mailbox itself (it has its password).
 	DeletesOnServer bool `json:"deletesOnServer"`
+	// Mail deleted in the mailbox itself is taken out of the archive too.
+	FollowDeletes bool      `json:"followDeletes"`
+	FollowChecked time.Time `json:"followChecked,omitzero"`
+	FollowRemoved int       `json:"followRemoved,omitempty"`
+	FollowError   string    `json:"followError,omitempty"`
+	FollowPending int       `json:"followPending,omitempty"`
 }
 
 type MailStatus struct {
@@ -129,9 +150,11 @@ func (s *Server) MailStatus(ctx context.Context, person string, admin bool) Mail
 	out.Reachable = true
 	owner := map[uint64]string{}
 	creds := map[uint64]bool{}
+	mine := map[uint64]state.MailAccount{}
 	for _, m := range st.Mail {
 		owner[m.ID] = m.Person
 		creds[m.ID] = m.IMAPPassword != ""
+		mine[m.ID] = m
 	}
 	type job struct {
 		a     bichon.Account
@@ -154,7 +177,12 @@ func (s *Server) MailStatus(ctx context.Context, person string, admin bool) Mail
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r := MailAccountStatus{ID: j.a.ID, Email: j.a.Email, Person: j.owner, Paused: !j.a.Enabled, DeletesOnServer: creds[j.a.ID]}
+			m := mine[j.a.ID]
+			r := MailAccountStatus{
+				ID: j.a.ID, Email: j.a.Email, Person: j.owner, Paused: !j.a.Enabled, DeletesOnServer: creds[j.a.ID],
+				FollowDeletes: m.FollowDeletes, FollowChecked: m.FollowChecked, FollowRemoved: m.FollowRemoved, FollowError: m.FollowError,
+				FollowPending: m.FollowPending,
+			}
 			if stats, err := b.Stats(ctx, j.a.ID); err == nil {
 				r.Count, r.Bytes, r.Syncing, r.LastSync, r.Error = stats.Count, stats.Bytes, stats.Syncing, stats.LastSync, stats.LastError
 			}
@@ -755,13 +783,26 @@ func (s *Server) DeleteMail(ctx context.Context, person string, ids map[uint64][
 	return out, nil
 }
 
+// followEvery is how often a mailbox that follows deletions is compared with the archive.
+const followEvery = 6 * time.Hour
+
 // MailWorker finishes setting up mailboxes whose folders weren't chosen yet (the server restarted
-// before the mailbox had connected).
+// before the mailbox had connected), and takes out of the archive what was deleted in mailboxes that ask for it.
 func (s *Server) MailWorker(ctx context.Context) {
 	for {
 		for _, m := range s.Store.Read().Mail {
 			if !m.FoldersChosen {
 				s.chooseFolders(ctx, m.ID)
+			}
+			if m.FollowDeletes && s.Now().Sub(m.FollowChecked) >= followEvery {
+				if _, busy := s.running.LoadOrStore(m.ID, true); !busy {
+					s.bg.Add(1)
+					go func() {
+						defer s.bg.Done()
+						defer s.running.Delete(m.ID)
+						s.FollowMailDeletes(ctx, m.ID, false)
+					}()
+				}
 			}
 		}
 		select {
@@ -770,4 +811,232 @@ func (s *Server) MailWorker(ctx context.Context) {
 		case <-time.After(10 * time.Minute):
 		}
 	}
+}
+
+// SetMailFollow turns on or off taking out of [person]'s archive what's deleted in the mailbox itself.
+// Turned on, the first check starts straight away. [allow] lets that check remove that many more messages
+// than a check would on its own (see [followLimit]): the number the person was shown and agreed to.
+func (s *Server) SetMailFollow(ctx context.Context, person string, id uint64, on bool, allow int) error {
+	if err := s.ownsMail(person, id); err != nil {
+		return err
+	}
+	if on && !slices.ContainsFunc(s.Store.Read().Mail, func(m state.MailAccount) bool { return m.ID == id && m.IMAPPassword != "" }) {
+		return ErrNeedMailPassword
+	}
+	if err := s.Store.Update(func(st *state.State) error {
+		for i := range st.Mail {
+			if st.Mail[i].ID == id {
+				m := &st.Mail[i]
+				if on && allow > 0 {
+					if m.FollowDeletes && m.FollowPending > 0 {
+						m.FollowAllowed = min(allow, m.FollowPending) // no more than the person was shown
+					}
+					continue
+				}
+				m.FollowDeletes = on
+				m.FollowGen++
+				m.FollowChecked, m.FollowRemoved, m.FollowError, m.FollowPending, m.FollowAllowed = time.Time{}, 0, "", 0, 0
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if allow > 0 {
+		s.Log.Printf("mail: %s let mailbox %d's next check remove up to %d more messages", person, id, allow)
+	} else {
+		s.Log.Printf("mail: %s turned following deletions %s for mailbox %d", person, map[bool]string{true: "on", false: "off"}[on], id)
+	}
+	if _, waiting := s.queued.LoadOrStore(id, true); on && !waiting {
+		s.bg.Add(1)
+		go func() {
+			defer s.bg.Done()
+			s.FollowMailDeletes(context.WithoutCancel(ctx), id, true)
+		}()
+	} else if !waiting {
+		s.queued.Delete(id)
+	}
+	return nil
+}
+
+// errStillArchiving: the archive is still downloading the mailbox, so it isn't compared yet.
+var errStillArchiving = errors.New("the archive is still downloading this mailbox")
+
+// tooMany: a check found more to remove than it may on its own. older: some are older than anything the
+// mailbox still shows, as when it shows only its newest messages.
+type tooMany struct {
+	n     int
+	older bool
+}
+
+func (e tooMany) Error() string {
+	if e.older {
+		return fmt.Sprintf("%d emails are no longer in the mailbox, some older than anything it still shows; the mailbox may show only its newest emails, so they were kept until you confirm", e.n)
+	}
+	return fmt.Sprintf("%d emails are no longer in the mailbox; that's more than usual, so they were kept until you confirm", e.n)
+}
+
+// followLimit is how many messages one check removes on its own, out of [considered] compared: a big
+// share gone at once is more likely a mailbox the server showed only part of than mail really deleted.
+func followLimit(considered int) int {
+	return max(50, considered/10)
+}
+
+// FollowMailDeletes takes out of mailbox [id]'s archive the messages no longer in the mailbox itself, when
+// due or [now]. When the mailbox can't be read completely, or looks empty, nothing is removed.
+func (s *Server) FollowMailDeletes(ctx context.Context, id uint64, now bool) {
+	s.followMu.Lock() // one check at a time: two would only do the same work
+	defer s.followMu.Unlock()
+	if now {
+		s.queued.Delete(id) // from here on, another request needs a check of its own
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Hour)
+	defer cancel()
+	m, ok := s.mailAccount(id)
+	if !ok || !m.FollowDeletes || !now && s.Now().Sub(m.FollowChecked) < followEvery {
+		return // turned off, or checked while this one waited
+	}
+	removed, err := s.followDeletes(ctx, m)
+	if errors.Is(err, errStillArchiving) {
+		return // the worker tries again in a few minutes
+	}
+	var many tooMany
+	compared := err == nil || errors.As(err, &many)
+	switch {
+	case errors.As(err, &many):
+		s.Log.Printf("mail: mailbox %d: %v", id, err)
+	case err != nil:
+		s.Log.Printf("mail: comparing mailbox %d with its archive: %v", id, err)
+	case removed > 0:
+		s.Log.Printf("mail: took %d messages deleted in mailbox %d out of its archive", removed, id)
+	}
+	_ = s.Store.Update(func(st *state.State) error {
+		for i := range st.Mail {
+			if x := &st.Mail[i]; x.ID == id && x.FollowDeletes && x.FollowGen == m.FollowGen { // not turned off (and on) meanwhile
+				x.FollowChecked, x.FollowRemoved, x.FollowError = s.Now(), removed, ""
+				if err != nil {
+					x.FollowError = err.Error()
+				}
+				if compared {
+					x.FollowPending = many.n
+					if x.FollowAllowed == m.FollowAllowed {
+						x.FollowAllowed = 0 // used; one given meanwhile is for the next check
+					}
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Server) mailAccount(id uint64) (state.MailAccount, bool) {
+	for _, m := range s.Store.Read().Mail {
+		if m.ID == id {
+			return m, true
+		}
+	}
+	return state.MailAccount{}, false
+}
+
+// followDeletes compares the archive with the mailbox and removes from the archive what's gone from it. Only
+// copies of folders that were read are compared, each message missing from the whole mailbox is looked for once
+// more on its own, and a check removes at most [followLimit] messages unless the person agreed to more.
+func (s *Server) followDeletes(ctx context.Context, m state.MailAccount) (int, error) {
+	if m.IMAPPassword == "" {
+		return 0, ErrNeedMailPassword
+	}
+	b, err := s.mailClient()
+	if err != nil {
+		return 0, err
+	}
+	if st, err := b.Stats(ctx, m.ID); err != nil {
+		return 0, fmt.Errorf("reading the archive's state: %w", err)
+	} else if st.Syncing {
+		return 0, errStillArchiving
+	}
+	// The archive first: anything in it was in the mailbox before the mailbox is read below.
+	type entry struct {
+		id, messageID, folder string
+		arrived               time.Time
+	}
+	var archived []entry
+	seen := map[string]bool{}
+	for page := 1; ; page++ {
+		p, err := b.Search(ctx, bichon.Search{Accounts: []uint64{m.ID}, Page: page, Size: 100})
+		if err != nil {
+			return 0, fmt.Errorf("listing the archive: %w", err)
+		}
+		for _, e := range p.Items {
+			if !seen[e.ID] {
+				seen[e.ID] = true
+				archived = append(archived, entry{e.ID, e.MessageID, e.MailboxName, time.UnixMilli(e.InternalDate)})
+			}
+		}
+		if len(p.Items) < 100 || page*100 >= p.Total {
+			break
+		}
+	}
+	if len(archived) == 0 {
+		return 0, nil
+	}
+	box, err := s.messageIDsOnServer(ctx, imapOf(m))
+	if err != nil {
+		return 0, err
+	}
+	if !slices.ContainsFunc(slices.Collect(maps.Values(box.Folders)), func(ids map[string]bool) bool { return len(ids) > 0 }) {
+		// More likely a hiccup at the mail server than every message deleted: never empty the archive on it.
+		return 0, errors.New("the mailbox looked empty, so nothing was taken out of the archive")
+	}
+	considered := 0
+	missing := map[string][]entry{} // Message-ID as archived → the archive's copies
+	for _, e := range archived {
+		if _, read := box.Folders[e.folder]; !read || box.All != "" && e.folder != box.All {
+			continue // a folder that wasn't read: nothing is known about it
+		}
+		id := mailserver.NormID(e.messageID)
+		if id == "" || strings.HasSuffix(id, "@bichon") {
+			continue // can't be looked for in the mailbox
+		}
+		considered++
+		if len(box.Folders[e.folder]) == 0 {
+			// The rest of the mailbox answered but not this folder: a hiccup more likely than all of it deleted.
+			return 0, fmt.Errorf("the folder %q looked empty, so nothing was taken out of the archive", e.folder)
+		}
+		if !box.Has(id) {
+			missing[e.messageID] = append(missing[e.messageID], e)
+		}
+	}
+	if len(missing) == 0 {
+		return 0, nil
+	}
+	there, err := s.stillOnServer(ctx, imapOf(m), slices.Collect(maps.Keys(missing)))
+	if err != nil {
+		return 0, fmt.Errorf("looking for the missing emails once more: %w", err)
+	}
+	var gone []string
+	older := false
+	for mid, copies := range missing {
+		if !there[mid] {
+			for _, e := range copies {
+				gone = append(gone, e.id)
+				if oldest, ok := box.Oldest[e.folder]; ok && !e.arrived.After(oldest) {
+					older = true
+				}
+			}
+		}
+	}
+	if older && len(gone) > m.FollowAllowed || len(gone) > followLimit(considered)+m.FollowAllowed {
+		return 0, tooMany{len(gone), older}
+	}
+	removed := 0
+	for chunk := range slices.Chunk(gone, 200) {
+		if now, ok := s.mailAccount(m.ID); !ok || !now.FollowDeletes || now.FollowGen != m.FollowGen {
+			return removed, nil // turned off meanwhile
+		}
+		if err := b.Delete(ctx, map[uint64][]string{m.ID: chunk}); err != nil {
+			return removed, fmt.Errorf("taking deleted mail out of the archive: %w", err)
+		}
+		removed += len(chunk)
+	}
+	return removed, nil
 }

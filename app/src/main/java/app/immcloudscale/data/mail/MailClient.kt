@@ -30,6 +30,11 @@ import java.util.concurrent.TimeUnit
     val lastSync: String? = null,
     val error: String? = null,
     val deletesOnServer: Boolean = false,
+    val followDeletes: Boolean = false,
+    val followChecked: String? = null,
+    val followRemoved: Int = 0,
+    val followError: String? = null,
+    val followPending: Int = 0,
 )
 @Serializable data class MailStatus(
     val configured: Boolean = false,
@@ -109,6 +114,10 @@ class MailClient(private val http: OkHttpClient, private val settings: () -> App
     suspend fun add(m: NewMailbox): Mailbox = parse(call("POST", "/api/v1/me/mail/accounts", json.encodeToString(NewMailbox.serializer(), m)))
     suspend fun setPassword(id: String, password: String) {
         call("POST", "/api/v1/me/mail/accounts/$id/password", json.encodeToString(mapOf("password" to password)))
+    }
+    /** [allow]: removals a check held back as too many, which the person agreed to. */
+    suspend fun follow(id: String, on: Boolean, allow: Int = 0) {
+        call("POST", "/api/v1/me/mail/accounts/$id/follow", """{"on":$on,"allow":$allow}""")
     }
     suspend fun pause(id: String, paused: Boolean) { call("POST", "/api/v1/me/mail/accounts/$id/pause", """{"paused":$paused}""") }
     suspend fun remove(id: String) { call("DELETE", "/api/v1/me/mail/accounts/$id") }

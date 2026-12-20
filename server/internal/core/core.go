@@ -27,17 +27,22 @@ import (
 	"github.com/FenOps/immcloudscale/server/internal/wg"
 )
 
-const Version = "0.5.6"
+const Version = "0.5.7"
 
 const ncAdmin = "ics-admin"
 
 type Server struct {
 	iphoneMu sync.Mutex     // see InviteToIPhone
+	followMu sync.Mutex     // one check of mailboxes against their archive at a time
+	running  sync.Map       // mailbox IDs whose check the worker started and that hasn't finished
+	queued   sync.Map       // mailbox IDs with a check asked for by the person, waiting or running
 	bg       sync.WaitGroup // work started in the background (Wait lets tests finish cleanly)
 
 	// Signing in to people's own mailboxes (nil: over IMAP; tests replace them).
-	MailCheck  func(context.Context, mailserver.Account) error
-	MailDelete func(context.Context, mailserver.Account, []mailserver.Message) ([]error, error)
+	MailCheck      func(context.Context, mailserver.Account) error
+	MailDelete     func(context.Context, mailserver.Account, []mailserver.Message) ([]error, error)
+	MailIDs        func(context.Context, mailserver.Account) (mailserver.Contents, error)
+	MailStillThere func(context.Context, mailserver.Account, []string) (map[string]bool, error)
 
 	Store  *state.Store
 	Docker stack.Runner

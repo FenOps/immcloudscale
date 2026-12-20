@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,14 @@ import (
 	"github.com/FenOps/immcloudscale/server/internal/state"
 )
 
+// mid is the Message-ID the fake gives message [m]: m itself when it looks like one (Bichon's made-up "…@bichon").
+func mid(m string) string {
+	if strings.Contains(m, "@") {
+		return m
+	}
+	return m + "@mail.example"
+}
+
 // fakeBichon mimics the parts of Bichon's API the server uses.
 type fakeBichon struct {
 	mu        sync.Mutex
@@ -25,6 +34,8 @@ type fakeBichon struct {
 	folders   map[uint64][]string       // id -> sync_folders set
 	enabled   map[uint64]bool
 	messages  map[uint64][]string // account -> message ids
+	folderOf  map[string]string   // message id -> folder it was archived from (default: All Mail)
+	syncing   bool                // still downloading
 	searched  [][]uint64          // account_ids of each search
 	deleted   map[uint64][]string
 	token     string
@@ -162,6 +173,10 @@ func withBichon(t *testing.T, s *Server) *fakeBichon {
 		json.NewEncoder(w).Encode(map[string]any{"total_count": len(f.messages[id]), "total_size": 100})
 	}))
 	mux.HandleFunc("GET /api/v1/accounts/{id}/download-stats", authed(func(w http.ResponseWriter, r *http.Request) {
+		if f.syncing {
+			io.WriteString(w, `{"active_session":{},"history":[]}`)
+			return
+		}
 		io.WriteString(w, `{"active_session":null,"history":[{"end_time":1795847262104,"status":"Success"}]}`)
 	}))
 	mux.HandleFunc("POST /api/v1/search-messages", authed(func(w http.ResponseWriter, r *http.Request) {
@@ -175,7 +190,9 @@ func withBichon(t *testing.T, s *Server) *fakeBichon {
 		items := []map[string]any{}
 		for _, a := range in.Filter.AccountIDs {
 			for _, m := range f.messages[a] {
-				items = append(items, map[string]any{"id": m, "account_id": a, "subject": "About " + m, "date": 0, "internal_date": 1795847255000})
+				folder := cmp.Or(f.folderOf[m], "[Gmail]/All Mail")
+				items = append(items, map[string]any{"id": m, "account_id": a, "subject": "About " + m, "date": 0, "internal_date": 1795847255000,
+					"message_id": "<" + mid(m) + ">", "mailbox_name": folder})
 			}
 		}
 		json.NewEncoder(w).Encode(map[string]any{"items": items, "total_items": len(items)})
@@ -563,5 +580,279 @@ func TestDeletingIsLimitedPerRequest(t *testing.T) {
 	}
 	if _, err := s.DeleteMail(context.Background(), "camille", map[uint64][]string{a.ID: ids}); err == nil {
 		t.Fatal("no limit")
+	}
+}
+
+// followFake lets the tests set what the mail server holds: [mailbox] for the first read, [there] for the
+// second look at each missing message.
+type followFake struct {
+	mailbox  map[string]bool
+	there    map[string]bool
+	err      error
+	reads    int
+	onSecond func()
+	oldest   time.Time // when the oldest message the mail server shows arrived
+}
+
+func (x *followFake) install(s *Server) {
+	s.MailIDs = func(context.Context, mailserver.Account) (mailserver.Contents, error) {
+		x.reads++
+		c := mailserver.Contents{All: "[Gmail]/All Mail", Folders: map[string]map[string]bool{"[Gmail]/All Mail": x.mailbox}, Oldest: map[string]time.Time{}}
+		if !x.oldest.IsZero() {
+			c.Oldest["[Gmail]/All Mail"] = x.oldest
+		}
+		return c, x.err
+	}
+	s.MailStillThere = func(_ context.Context, _ mailserver.Account, ids []string) (map[string]bool, error) {
+		if x.onSecond != nil {
+			x.onSecond()
+		}
+		out := map[string]bool{}
+		for _, id := range ids {
+			if x.there[mailserver.NormID(id)] {
+				out[id] = true
+			}
+		}
+		return out, nil
+	}
+}
+
+func TestMailDeletedInTheMailboxLeavesTheArchiveWhenAsked(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	f := withBichon(t, s)
+	ctx := context.Background()
+	a, _ := s.AddMail(ctx, "camille", NewMailbox{Email: "camille@gmail.com", Password: "app pass"})
+	s.bg.Wait()
+	x := &followFake{}
+	x.install(s)
+	f.mu.Lock()
+	f.messages[a.ID] = []string{"m1", "m2", "m3", "m4", "nomid@bichon", "inbox1"}
+	f.folderOf = map[string]string{"inbox1": "INBOX"} // a folder that isn't read: never compared
+	f.mu.Unlock()
+	x.mailbox = map[string]bool{"m1@mail.example": true, "m3@mail.example": true}
+	x.there = map[string]bool{"m4@mail.example": true} // missing from the big read, found when looked for again
+
+	// Off (the default): the archive keeps everything.
+	s.FollowMailDeletes(ctx, a.ID, true)
+	if x.reads != 0 || len(f.deleted[a.ID]) != 0 {
+		t.Fatalf("checked while off: %d reads, %v", x.reads, f.deleted)
+	}
+	if err := s.SetMailFollow(ctx, "nina", a.ID, true, 0); !errors.Is(err, ErrNotYourMail) {
+		t.Fatalf("someone else's mailbox: %v", err)
+	}
+	if err := s.SetMailFollow(ctx, "camille", a.ID, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.bg.Wait() // the first check starts straight away
+	f.mu.Lock()
+	if strings.Join(f.deleted[a.ID], ",") != "m2" {
+		t.Fatalf("only m2 is gone from the mailbox, archive deleted %v", f.deleted[a.ID])
+	}
+	f.messages[a.ID] = []string{"m1", "m3", "m4", "nomid@bichon", "inbox1"}
+	f.mu.Unlock()
+	st := s.MailStatus(ctx, "camille", false).Accounts[0]
+	if !st.FollowDeletes || st.FollowRemoved != 1 || st.FollowChecked.IsZero() || st.FollowError != "" {
+		t.Fatalf("%+v", st)
+	}
+
+	// Not due yet: the worker's call does nothing.
+	x.reads = 0
+	s.FollowMailDeletes(ctx, a.ID, false)
+	if x.reads != 0 {
+		t.Fatal("checked again before it was due")
+	}
+
+	// The mailbox can't be read, or looks empty: nothing leaves the archive.
+	x.err = errors.New("reading the folder \"[Gmail]/All Mail\": timeout")
+	s.FollowMailDeletes(ctx, a.ID, true)
+	x.err, x.mailbox = nil, map[string]bool{}
+	s.FollowMailDeletes(ctx, a.ID, true)
+	f.mu.Lock()
+	if len(f.deleted[a.ID]) != 1 {
+		t.Fatalf("emptied the archive on a bad read: %v", f.deleted[a.ID])
+	}
+	f.mu.Unlock()
+	if st := s.MailStatus(ctx, "camille", false).Accounts[0]; !strings.Contains(st.FollowError, "looked empty") {
+		t.Fatalf("%+v", st)
+	}
+
+	// The archive is still downloading: no check, and none recorded.
+	before := s.MailStatus(ctx, "camille", false).Accounts[0].FollowChecked
+	f.mu.Lock()
+	f.syncing = true
+	f.mu.Unlock()
+	x.reads = 0
+	s.FollowMailDeletes(ctx, a.ID, true)
+	if x.reads != 0 || !s.MailStatus(ctx, "camille", false).Accounts[0].FollowChecked.Equal(before) {
+		t.Fatal("compared while the archive was downloading")
+	}
+	f.mu.Lock()
+	f.syncing = false
+	f.mu.Unlock()
+
+	// Turned off while a check runs: it stops before removing anything.
+	x.mailbox = map[string]bool{"m3@mail.example": true}
+	x.onSecond = func() {
+		if err := s.SetMailFollow(ctx, "camille", a.ID, false, 0); err != nil {
+			t.Error(err)
+		}
+	}
+	s.FollowMailDeletes(ctx, a.ID, true)
+	f.mu.Lock()
+	if len(f.deleted[a.ID]) != 1 {
+		t.Fatalf("removed after being turned off: %v", f.deleted[a.ID])
+	}
+	f.mu.Unlock()
+	x.reads = 0
+	s.FollowMailDeletes(ctx, a.ID, true)
+	if x.reads != 0 {
+		t.Fatal("checked after being turned off")
+	}
+}
+
+func TestAnUnusuallyBigRemovalWaitsForThePerson(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	f := withBichon(t, s)
+	ctx := context.Background()
+	a, _ := s.AddMail(ctx, "camille", NewMailbox{Email: "camille@gmail.com", Password: "app pass"})
+	s.bg.Wait()
+	x := &followFake{mailbox: map[string]bool{}}
+	x.install(s)
+	var all []string
+	for i := range 100 {
+		m := "m" + strconv.Itoa(i)
+		all = append(all, m)
+		if i < 40 {
+			x.mailbox[mid(m)] = true // 60 of 100 gone: more than one check removes on its own
+		}
+	}
+	f.mu.Lock()
+	f.messages[a.ID] = all
+	f.mu.Unlock()
+	if err := s.SetMailFollow(ctx, "camille", a.ID, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.bg.Wait()
+	st := s.MailStatus(ctx, "camille", false).Accounts[0]
+	if len(f.deleted[a.ID]) != 0 || st.FollowPending != 60 || !strings.Contains(st.FollowError, "60 emails") {
+		t.Fatalf("removed %d, %+v", len(f.deleted[a.ID]), st)
+	}
+	// The person agrees: the next check removes them, and the agreement doesn't carry over.
+	if err := s.SetMailFollow(ctx, "camille", a.ID, true, 60); err != nil {
+		t.Fatal(err)
+	}
+	s.bg.Wait()
+	st = s.MailStatus(ctx, "camille", false).Accounts[0]
+	if len(f.deleted[a.ID]) != 60 || st.FollowPending != 0 || st.FollowRemoved != 60 || st.FollowError != "" {
+		t.Fatalf("removed %d, %+v", len(f.deleted[a.ID]), st)
+	}
+	if s.Store.Read().Mail[0].FollowAllowed != 0 {
+		t.Fatal("the agreement carried over")
+	}
+}
+
+func TestTheAgreementIsCappedAndOutlivesACheckAlreadyRunning(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	f := withBichon(t, s)
+	ctx := context.Background()
+	a, _ := s.AddMail(ctx, "camille", NewMailbox{Email: "camille@gmail.com", Password: "app pass"})
+	s.bg.Wait()
+	x := &followFake{mailbox: map[string]bool{"keep@mail.example": true}}
+	x.install(s)
+	all := []string{"keep"}
+	for i := range 60 {
+		all = append(all, "m"+strconv.Itoa(i))
+	}
+	f.mu.Lock()
+	f.messages[a.ID] = all
+	f.mu.Unlock()
+	if err := s.SetMailFollow(ctx, "camille", a.ID, true, 5000); err != nil { // nothing held yet: ignored
+		t.Fatal(err)
+	}
+	if err := s.SetMailFollow(ctx, "camille", a.ID, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.bg.Wait()
+	if m := s.Store.Read().Mail[0]; m.FollowPending != 60 || m.FollowAllowed != 0 {
+		t.Fatalf("%+v", m)
+	}
+	// The person agrees while a check that didn't have the agreement is running.
+	x.onSecond = func() {
+		x.onSecond = nil
+		if err := s.SetMailFollow(ctx, "camille", a.ID, true, 5000); err != nil {
+			t.Error(err)
+		}
+		if got := s.Store.Read().Mail[0].FollowAllowed; got != 60 {
+			t.Errorf("agreed to %d, not the 60 shown", got)
+		}
+	}
+	s.FollowMailDeletes(ctx, a.ID, true)
+	s.bg.Wait() // the check the agreement asked for
+	if len(f.deleted[a.ID]) != 60 {
+		t.Fatalf("the agreement was lost: removed %d", len(f.deleted[a.ID]))
+	}
+}
+
+func TestAFolderThatLooksEmptyLosesNothing(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	f := withBichon(t, s)
+	ctx := context.Background()
+	a, _ := s.AddMail(ctx, "camille", NewMailbox{Email: "camille@gmail.com", Password: "app pass"}) // read as if it had no All Mail
+	s.bg.Wait()
+	s.MailIDs = func(context.Context, mailserver.Account) (mailserver.Contents, error) {
+		return mailserver.Contents{Folders: map[string]map[string]bool{"INBOX": {"m1@mail.example": true}, "Archive": {}}}, nil
+	}
+	s.MailStillThere = func(context.Context, mailserver.Account, []string) (map[string]bool, error) { return nil, nil }
+	f.mu.Lock()
+	f.messages[a.ID] = []string{"m1", "old1", "old2"}
+	f.folderOf = map[string]string{"m1": "INBOX", "old1": "Archive", "old2": "Archive"}
+	f.mu.Unlock()
+	if err := s.SetMailFollow(ctx, "camille", a.ID, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.bg.Wait()
+	st := s.MailStatus(ctx, "camille", false).Accounts[0]
+	if len(f.deleted[a.ID]) != 0 || !strings.Contains(st.FollowError, `"Archive" looked empty`) {
+		t.Fatalf("removed %v, %+v", f.deleted[a.ID], st)
+	}
+}
+
+func TestAMailboxShowingOnlyItsNewestEmailsLosesNothing(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	f := withBichon(t, s)
+	ctx := context.Background()
+	a, _ := s.AddMail(ctx, "camille", NewMailbox{Email: "camille@gmail.com", Password: "app pass"})
+	s.bg.Wait()
+	// Only a few emails dropped out of sight, but all of them older than anything the server still shows.
+	x := &followFake{mailbox: map[string]bool{"m1@mail.example": true}, oldest: time.UnixMilli(1795847255000).Add(time.Hour)}
+	x.install(s)
+	f.mu.Lock()
+	f.messages[a.ID] = []string{"m1", "m2", "m3"}
+	f.mu.Unlock()
+	if err := s.SetMailFollow(ctx, "camille", a.ID, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.bg.Wait()
+	st := s.MailStatus(ctx, "camille", false).Accounts[0]
+	if len(f.deleted[a.ID]) != 0 || st.FollowPending != 2 || !strings.Contains(st.FollowError, "newest") {
+		t.Fatalf("removed %v, %+v", f.deleted[a.ID], st)
+	}
+	// Newer than the oldest still shown: really deleted.
+	x.oldest = time.UnixMilli(1795847255000).Add(-time.Hour)
+	s.FollowMailDeletes(ctx, a.ID, true)
+	if len(f.deleted[a.ID]) != 2 {
+		t.Fatalf("removed %v", f.deleted[a.ID])
+	}
+}
+
+func TestFollowingDeletionsNeedsTheMailboxPassword(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	withBichon(t, s)
+	ctx := context.Background()
+	a, _ := s.AddMail(ctx, "camille", NewMailbox{Email: "camille@gmail.com", Password: "app pass"})
+	s.bg.Wait()
+	_ = s.Store.Update(func(st *state.State) error { st.Mail[0].IMAPPassword = ""; return nil })
+	if err := s.SetMailFollow(ctx, "camille", a.ID, true, 0); !errors.Is(err, ErrNeedMailPassword) {
+		t.Fatalf("%v", err)
 	}
 }

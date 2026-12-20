@@ -3,11 +3,14 @@
 package mailserver
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/textproto"
 	"slices"
 	"strings"
 	"time"
@@ -115,9 +118,22 @@ func findMoved(ctx context.Context, c *client.Client, msgs []Message, results []
 // errNotFound: the message isn't in the selected folder.
 var errNotFound = errors.New("not in this folder")
 
-// normID is a Message-ID without its angle brackets and spaces, for comparing.
+// normID is a Message-ID to search for: what's between its angle brackets (anything after them, like a
+// comment, left out), without spaces.
 func normID(id string) string {
-	return strings.Trim(strings.TrimSpace(id), "<>")
+	if i := strings.IndexByte(id, '<'); i >= 0 {
+		id = id[i+1:]
+		if j := strings.IndexByte(id, '>'); j >= 0 {
+			id = id[:j]
+		}
+	}
+	return strings.TrimSpace(id)
+}
+
+// NormID is a Message-ID as compared: [normID] in lower case. Servers and archives don't always write the
+// same one the same way.
+func NormID(id string) string {
+	return strings.ToLower(normID(id))
 }
 
 func connect(ctx context.Context, a Account) (*client.Client, error) {
@@ -277,8 +293,11 @@ func find(c *client.Client, ids []string) (map[string][]uint32, error) {
 		if m.Envelope == nil {
 			continue
 		}
-		if id := normID(m.Envelope.MessageId); slices.Contains(ids, id) {
-			found[id] = append(found[id], m.Uid)
+		got := NormID(m.Envelope.MessageId)
+		for _, id := range ids {
+			if NormID(id) == got {
+				found[id] = append(found[id], m.Uid)
+			}
 		}
 	}
 	return found, <-done
@@ -288,7 +307,7 @@ func find(c *client.Client, ids []string) (map[string][]uint32, error) {
 func anyOf(ids []string) *imap.SearchCriteria {
 	crit := imap.NewSearchCriteria()
 	if len(ids) == 1 {
-		crit.Header.Add("Message-ID", "<"+ids[0]+">")
+		crit.Header.Add("Message-ID", "<"+normID(ids[0])+">")
 		return crit
 	}
 	half := len(ids) / 2
@@ -350,4 +369,168 @@ func Check(ctx context.Context, a Account) error {
 		return err
 	}
 	return c.Logout()
+}
+
+// Contents is what [MessageIDs] read: the Message-IDs (as [NormID] gives them) in each folder it looked in.
+// All is the folder holding every message (Gmail's "All Mail") when the mailbox has one; then it's the only
+// folder read.
+// Oldest is, for each folder, when its oldest message arrived: a server that shows only the newest messages
+// makes everything older look deleted.
+type Contents struct {
+	All     string
+	Folders map[string]map[string]bool
+	Oldest  map[string]time.Time
+}
+
+// Has is whether message [id] is in any folder that was read.
+func (m Contents) Has(id string) bool {
+	id = NormID(id)
+	for _, ids := range m.Folders {
+		if ids[id] {
+			return true
+		}
+	}
+	return false
+}
+
+// fetchBatch is how many messages' headers are asked for at a time.
+var fetchBatch = 2000
+
+// MessageIDs reads the Message-ID of every message still in the mailbox: in Gmail's "All Mail" when there is
+// one, else in every folder but Trash and spam. A folder that can't be read completely is an error, never a
+// smaller answer, since what's missing here is taken as deleted.
+func MessageIDs(ctx context.Context, a Account) (Contents, error) {
+	c, err := connect(ctx, a)
+	if err != nil {
+		return Contents{}, err
+	}
+	defer c.Logout()
+	c.Timeout = 10 * time.Minute // a big batch of headers takes a while
+	out, scan, err := readable(c)
+	if err != nil {
+		return Contents{}, err
+	}
+	for _, f := range scan {
+		if err := ctx.Err(); err != nil {
+			return Contents{}, err
+		}
+		ids, oldest, err := idsIn(ctx, c, f)
+		if err != nil {
+			return Contents{}, fmt.Errorf("reading the folder %q on the mail server: %w", f, err)
+		}
+		out.Folders[f] = ids
+		if !oldest.IsZero() {
+			out.Oldest[f] = oldest
+		}
+	}
+	return out, nil
+}
+
+// readable is the folders [MessageIDs] reads: All Mail alone, or every folder but Trash and spam.
+func readable(c *client.Client) (Contents, []string, error) {
+	trash, folders, err := trashFolder(c)
+	if err != nil {
+		return Contents{}, nil, fmt.Errorf("listing the folders on the mail server: %w", err)
+	}
+	out := Contents{Folders: map[string]map[string]bool{}, Oldest: map[string]time.Time{}}
+	if len(folders) > 0 && folders[0].all {
+		out.All = folders[0].name
+		return out, []string{out.All}, nil
+	}
+	var scan []string
+	for _, f := range folders {
+		if !f.spam && f.name != trash {
+			scan = append(scan, f.name)
+		}
+	}
+	return out, scan, nil
+}
+
+// idsIn is the Message-IDs of the messages in [folder], and when the oldest arrived. Messages are read by UID,
+// [fetchBatch] at a time, so mail arriving or deleted meanwhile can't shift one out of sight; and every message
+// has to answer, since one whose header can't be read would otherwise look deleted.
+func idsIn(ctx context.Context, c *client.Client, folder string) (map[string]bool, time.Time, error) {
+	if _, err := c.Select(folder, true); err != nil {
+		return nil, time.Time{}, err
+	}
+	all := imap.NewSearchCriteria()
+	uids, err := c.UidSearch(all)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("listing its messages: %w", err)
+	}
+	ids := map[string]bool{}
+	var oldest time.Time
+	section := &imap.BodySectionName{BodyPartName: imap.BodyPartName{Specifier: imap.HeaderSpecifier, Fields: []string{"Message-ID"}}, Peek: true}
+	items := []imap.FetchItem{imap.FetchUid, imap.FetchInternalDate, section.FetchItem()}
+	for batch := range slices.Chunk(uids, fetchBatch) {
+		if err := ctx.Err(); err != nil {
+			return nil, time.Time{}, err
+		}
+		set := new(imap.SeqSet)
+		set.AddNum(batch...)
+		ch := make(chan *imap.Message, 100)
+		done := make(chan error, 1)
+		go func() { done <- c.UidFetch(set, items, ch) }()
+		answered := map[uint32]bool{}
+		for m := range ch {
+			r := m.GetBody(section)
+			if r == nil || !slices.Contains(batch, m.Uid) {
+				continue // a flag change another app made, not an answer
+			}
+			h, err := textproto.NewReader(bufio.NewReader(r)).ReadMIMEHeader()
+			if err != nil && len(h) == 0 && !errors.Is(err, io.EOF) {
+				continue
+			}
+			answered[m.Uid] = true
+			for _, v := range h.Values("Message-Id") {
+				if id := NormID(v); id != "" {
+					ids[id] = true
+				}
+			}
+			if !m.InternalDate.IsZero() && (oldest.IsZero() || m.InternalDate.Before(oldest)) {
+				oldest = m.InternalDate
+			}
+		}
+		if err := <-done; err != nil {
+			return nil, time.Time{}, err
+		}
+		if len(answered) < len(batch) {
+			return nil, time.Time{}, fmt.Errorf("only %d of %d messages could be read", len(answered), len(batch))
+		}
+	}
+	return ids, oldest, nil
+}
+
+// StillThere is which of [ids] the mail server still finds, searching for each in every folder [MessageIDs]
+// reads: a second look, one message at a time, before anything leaves the archive.
+func StillThere(ctx context.Context, a Account, ids []string) (map[string]bool, error) {
+	c, err := connect(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Logout()
+	c.Timeout = time.Minute
+	_, scan, err := readable(c)
+	if err != nil {
+		return nil, err
+	}
+	there := map[string]bool{}
+	for _, f := range scan {
+		if _, err := c.Select(f, true); err != nil {
+			return nil, fmt.Errorf("opening the folder %q on the mail server: %w", f, err)
+		}
+		for group := range slices.Chunk(ids, groupSize) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			found, err := find(c, group)
+			if err != nil {
+				return nil, fmt.Errorf("searching the folder %q on the mail server: %w", f, err)
+			}
+			for id := range found {
+				there[id] = true
+			}
+		}
+	}
+	return there, nil
 }
