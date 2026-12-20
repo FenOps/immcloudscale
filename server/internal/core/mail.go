@@ -640,6 +640,9 @@ func (s *Server) SetMailPassword(ctx context.Context, person string, id uint64, 
 // MaxMailDelete is how many emails one request may delete (the app sends bigger selections in parts).
 const MaxMailDelete = 100
 
+// mailDeleteTime is how long one request may work on the mail servers.
+var mailDeleteTime = 10 * time.Minute
+
 // MailDeleteResult says what was deleted, and what couldn't be (still in both places).
 type MailDeleteResult struct {
 	Deleted int              `json:"deleted"`
@@ -665,7 +668,8 @@ func (s *Server) DeleteMail(ctx context.Context, person string, ids map[uint64][
 		return out, fmt.Errorf("delete at most %d emails at a time", MaxMailDelete)
 	}
 	// Finish even if the phone stops waiting: stopping half way would leave mail gone from the server but archived.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+	whole := context.WithoutCancel(ctx)
+	ctx, cancel := context.WithTimeout(whole, mailDeleteTime)
 	defer cancel()
 	accounts := map[uint64]state.MailAccount{}
 	for _, m := range s.Store.Read().Mail {
@@ -735,7 +739,10 @@ func (s *Server) DeleteMail(ctx context.Context, person string, ids map[uint64][
 			}
 		}
 	}
-	if err := b.Delete(ctx, gone); err != nil {
+	// Also when time ran out: what's gone from the mail server has to leave the archive too.
+	actx, stop := context.WithTimeout(whole, time.Minute)
+	defer stop()
+	if err := b.Delete(actx, gone); err != nil {
 		// Gone from the mail server but still archived: deleting again finishes the job.
 		return out, fmt.Errorf("deleted from the mail server, but not from the archive on the NAS (try again): %w", err)
 	}

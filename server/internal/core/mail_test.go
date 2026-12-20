@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/FenOps/immcloudscale/server/internal/mailserver"
 	"github.com/FenOps/immcloudscale/server/internal/state"
@@ -386,6 +387,27 @@ func TestDeletingRemovesFromTheMailServerThenTheArchive(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.deleted[a.ID]) != 2 {
 		t.Fatalf("deleted from the archive while the mail server still has it: %v", f.deleted)
+	}
+}
+
+func TestRunningOutOfTimeStillClearsTheArchive(t *testing.T) {
+	s, _, _ := newTestServer(t)
+	f := withBichon(t, s)
+	a, _ := s.AddMail(context.Background(), "camille", NewMailbox{Email: "camille@gmail.com", Password: "app pass"})
+	defer func(d time.Duration) { mailDeleteTime = d }(mailDeleteTime)
+	mailDeleteTime = 200 * time.Millisecond
+	s.MailDelete = func(ctx context.Context, _ mailserver.Account, _ []mailserver.Message) ([]error, error) {
+		<-ctx.Done()
+		return []error{nil, ctx.Err()}, nil
+	}
+	res, err := s.DeleteMail(context.Background(), "camille", map[uint64][]string{a.ID: {"m1", "m2"}})
+	if err != nil || res.Deleted != 1 || len(res.Failed) != 1 || res.Failed[0].ID != "m2" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if strings.Join(f.deleted[a.ID], ",") != "m1" {
+		t.Fatalf("archive %v", f.deleted)
 	}
 }
 

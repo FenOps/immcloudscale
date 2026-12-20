@@ -102,8 +102,8 @@ data class MailQuery(val text: String = "", val account: String? = null, val has
  */
 class MailClient(private val http: OkHttpClient, private val settings: () -> AppSettings) {
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false; encodeDefaults = true }
-    // Deleting signs in to the mail server and looks through its folders: give it as long as the server allows.
-    private val slow by lazy { http.newBuilder().readTimeout(10, TimeUnit.MINUTES).build() }
+    // Deleting signs in to the mail server and looks through its folders: give it a little longer than the server does.
+    private val slow by lazy { http.newBuilder().readTimeout(12, TimeUnit.MINUTES).build() }
 
     suspend fun status(): MailStatus = parse(call("GET", "/api/v1/me/mail"))
     suspend fun add(m: NewMailbox): Mailbox = parse(call("POST", "/api/v1/me/mail/accounts", json.encodeToString(NewMailbox.serializer(), m)))
